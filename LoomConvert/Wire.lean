@@ -371,7 +371,7 @@ private def wireEntryDispositions : List EntryDisposition :=
 
 private def wireBuiltinFormats : List Format := [
   .pi, .claudeCode, .codexCli, .cursorAgent, .cursorIde, .hermes,
-  .googleAiStudio, .openCode]
+  .googleAiStudio, .openCode, .antigravity]
 
 private def wireFormats : List Format :=
   wireBuiltinFormats ++ [.other "future-format"]

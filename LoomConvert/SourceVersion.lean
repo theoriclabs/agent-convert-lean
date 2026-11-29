@@ -16,7 +16,7 @@ def reviewedSourceVersion : Format → Option String
   | .claudeCode => some "2.1.274"
   | .pi => some "3"
   | .openCode => some "1.1.34"
-  | .cursorAgent | .cursorIde | .hermes | .googleAiStudio | .other _ => none
+  | .cursorAgent | .cursorIde | .hermes | .googleAiStudio | .antigravity | .other _ => none
 
 private def versionNat? (part : String) : Option Nat := do
   guard (!part.isEmpty && part.toList.all Char.isDigit)
@@ -88,6 +88,7 @@ private def sourceReviewName : Format → String
   | .cursorIde => "Cursor IDE"
   | .hermes => "Hermes"
   | .googleAiStudio => "Google AI Studio"
+  | .antigravity => "Antigravity"
   | .other name => name
 
 /-- Importers pass the version on the physical source record, never a restored

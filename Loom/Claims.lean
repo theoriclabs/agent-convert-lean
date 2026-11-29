@@ -79,6 +79,7 @@ def claims : List Claim :=
   ++ Formats.CursorIde.claims
   ++ Formats.Hermes.claims
   ++ Formats.GoogleAiStudio.claims
+  ++ Formats.Antigravity.claims
 
 /-- Claims still carrying open work — the investigation queue, as a query. -/
 def openClaims : List Claim :=

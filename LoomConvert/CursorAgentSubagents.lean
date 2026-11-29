@@ -127,9 +127,10 @@ for native files, assign an explicit positional `CallRef` via `findAnchorCursor`
 each as a `sidechain` (anchored) or `detached` thread with the child's entries
 appended and re-based. Sessions with no `subagents/` dir return the root
 transcript unchanged after path-aware acquisition. -/
-def importCursorAgentSessionWithSubagents (sessionFile : System.FilePath) :
+def importCursorAgentSessionWithSubagents (sessionFile : System.FilePath)
+    (contents : Option String := none) :
     IO (Except String Transcript) := do
-  let mainText ← IO.FS.readFile sessionFile
+  let mainText ← contents.elim (IO.FS.readFile sessionFile) pure
   match ← importCursorTranscriptAtPath sessionFile mainText with
   | .error e => pure (.error e)
   | .ok main => do

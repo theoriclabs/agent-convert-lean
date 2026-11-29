@@ -1,25 +1,69 @@
 """Native Codex loading, offline request validation, and session naming."""
 import collections
-import copy
 import hashlib
 import http.server
 import json
 import os
 import selectors
 import shutil
+import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
 
 
+VALIDATION_LABELS = {
+    'native': 'native loading and local request serialization',
+    'fast': 'native loading with thread/read',
+    'artifact': 'artifact checks only',
+}
+
+
+def local_env(home):
+    env = os.environ.copy()
+    env['CODEX_HOME'] = str(home)
+    for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                'http_proxy', 'https_proxy', 'all_proxy'):
+        env.pop(key, None)
+    env['NO_PROXY'] = '127.0.0.1,localhost'
+    return env
+
+
+def loopback_error(error):
+    return ValueError(f'Native Codex validation could not bind localhost ({error}). '
+                      'Allow loopback for this command, or rerun with --validation fast for '
+                      'native loading without request serialization.')
+
+
+def preflight(executable, mode):
+    """Check local validation prerequisites before doing conversion work."""
+    if mode == 'artifact':
+        return
+    if not shutil.which(executable):
+        raise ValueError(f'Codex is required for --validation {mode}. Install Codex or '
+                         'use --validation artifact for structural checks only.')
+    if mode == 'native':
+        try:
+            with socket.socket() as listener:
+                listener.bind(('127.0.0.1', 0))
+                listener.listen(1)
+        except OSError as error:
+            raise loopback_error(error) from error
+
+
 class Rpc:
-    def __init__(self, executable, home, directory):
-        env = os.environ.copy()
+    def __init__(self, executable, home, directory, *, isolated=False):
+        env = local_env(home) if isolated else os.environ.copy()
         env['CODEX_HOME'] = str(home)
-        self.log = (directory / 'app-server.stderr.log').open('wb')
-        self.child = subprocess.Popen([executable, 'app-server', '--stdio'], stdin=subprocess.PIPE,
-                                      stdout=subprocess.PIPE, stderr=self.log, env=env, cwd=directory)
+        log_name = 'validation-app-server.stderr.log' if isolated else 'app-server.stderr.log'
+        self.log = (directory / log_name).open('wb')
+        try:
+            self.child = subprocess.Popen([executable, 'app-server', '--stdio'], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=self.log, env=env, cwd=directory)
+        except OSError:
+            self.log.close()
+            raise
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.child.stdout, selectors.EVENT_READ)
         self.buffer = b''
@@ -52,12 +96,19 @@ class Rpc:
         raise ValueError(f'Codex {method} timed out; see {self.log.name}')
 
     def __enter__(self):
-        self.request('initialize', {'clientInfo': {'name': 'agent-convert', 'version': '0.1.0'},
-                                    'capabilities': {'experimentalApi': True}})
-        self.send({'method': 'initialized', 'params': {}})
+        try:
+            self.request('initialize', {'clientInfo': {'name': 'agent-convert', 'version': '0.1.0'},
+                                        'capabilities': {'experimentalApi': True}})
+            self.send({'method': 'initialized', 'params': {}})
+        except BaseException:
+            self.close()
+            raise
         return self
 
     def __exit__(self, *args):
+        self.close()
+
+    def close(self):
         self.child.terminate()
         try:
             self.child.wait(timeout=5)
@@ -65,6 +116,8 @@ class Rpc:
             self.child.kill()
             self.child.wait()
         self.selector.close()
+        self.child.stdin.close()
+        self.child.stdout.close()
         self.log.close()
 
 
@@ -106,44 +159,94 @@ def tool_image_detail_omissions(before, after):
     return omissions
 
 
+def replayed_items(rows):
+    """The semantic history Codex rebuilds from the last replacement checkpoint."""
+    items = []
+    for row in rows:
+        payload = row.get('payload', {})
+        if row.get('type') == 'compacted' and isinstance(payload.get('replacement_history'), list):
+            items = list(payload['replacement_history'])
+        elif row.get('type') == 'response_item':
+            items.append(payload)
+    return items
+
+
+def artifact_line(row):
+    """Keep Loom's reserved Codex provenance in the core's canonical JSONL form."""
+    return json.dumps(row, ensure_ascii=False, separators=(',', ':'), sort_keys=True).replace(
+        '<', '\\u003c').replace('>', '\\u003e') + '\n'
+
+
+def verify_artifact_identity(rows, session_id, cwd):
+    headers = [row['payload'] for row in rows if row['type'] == 'session_meta']
+    if len(headers) != 1 or headers[0].get('id') != session_id:
+        raise ValueError('Converted artifact has a different or missing Codex session identity')
+    artifact_cwd = headers[0].get('cwd')
+    if not artifact_cwd or (cwd and Path(artifact_cwd).resolve() != Path(cwd).resolve()):
+        raise ValueError('Converted artifact has a different or missing Codex working directory')
+    return headers[0]
+
+
+def stage_rollout(rows, home, session_id, *, provider=None):
+    directory = home / 'sessions/2000/01/01'
+    directory.mkdir(parents=True)
+    path = directory / f'rollout-2000-01-01T00-00-00-{session_id}.jsonl'
+    with path.open('x', encoding='utf-8') as stream:
+        for row in rows:
+            if row['type'] == 'session_meta' and provider is not None:
+                row = {**row, 'payload': {**row['payload'], 'model_provider': provider}}
+            stream.write(artifact_line(row))
+
+
+def validate_load(rows, directory, executable):
+    """Check that the installed Codex runtime recognizes an identical private copy."""
+    header = next(row['payload'] for row in rows if row['type'] == 'session_meta')
+    session_id = header['id']
+    home = directory / 'codex-validation-home'
+    stage_rollout(rows, home, session_id)
+    with Rpc(executable, home, directory, isolated=True) as rpc:
+        loaded = rpc.request('thread/read', {'threadId': session_id, 'includeTurns': True})
+    if (loaded['thread']['id'] != session_id or
+            Path(loaded['thread']['cwd']).resolve() != Path(header['cwd']).resolve()):
+        raise ValueError('Codex loaded a different session identity or working directory')
+    return {'nativeLoad': True, 'nativeLoadMethod': 'thread/read',
+            'nativeRequestSerialization': False, 'liveModelRecall': False,
+            'historicalToolsRerun': 0, 'externalModelRequests': 0}
+
+
+def verify_resume_events(stdout, session_id):
+    threads = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        event = json.loads(line)
+        if event.get('type') == 'thread.started':
+            threads.append(event.get('thread_id'))
+        item = event.get('item', {})
+        if item.get('type') in ('command_execution', 'mcp_tool_call', 'web_search', 'dynamic_tool_call'):
+            raise ValueError('Validation unexpectedly requested a tool')
+    if threads != [session_id]:
+        raise ValueError('Codex request validation resumed a different or missing session identity')
+
+
 def validate(rows, directory, executable, model=None, model_cache=None, context_window=None):
     """Ask the actual Codex runtime to load and serialize a temporary copy.
 
     The only provider is a loopback test server. No real model is called and
     the fixed reply cannot request tools. Existing source tools are never run.
     """
-    if not shutil.which(executable):
-        raise ValueError('Codex is required for native validation; install Codex or use --validation artifact for a file-only export')
     header = next(row['payload'] for row in rows if row['type'] == 'session_meta')
     model = model or next((row['payload'].get('model') for row in reversed(rows)
                            if row['type'] == 'turn_context' and row['payload'].get('model')), None)
     if not model:
         raise ValueError('Converted history has no target model for native validation')
     session_id = header['id']
-    home = directory / 'codex-validation-home'
-    relative = Path('sessions/2000/01/01') / f'rollout-2000-01-01T00-00-00-{session_id}.jsonl'
-    path = home / relative
-    path.parent.mkdir(parents=True)
-    if model_cache and model_cache.exists():
-        shutil.copy2(model_cache, home / 'models_cache.json')
-    path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
-    with Rpc(executable, home, directory) as rpc:
-        loaded = rpc.request('thread/read', {'threadId': session_id, 'includeTurns': True})
-    if (loaded['thread']['id'] != session_id or
-            Path(loaded['thread']['cwd']).resolve() != Path(header['cwd']).resolve()):
-        raise ValueError('Codex loaded a different session identity or working directory')
-    # Use a new home so provider state from thread/read cannot conflict with the
-    # test-only provider. The deliverable retains its real model/provider.
+    # Exec resume proves identity and serialized history in one invocation.
+    # Switch only the private copy to the loopback test provider.
     test_home = directory / 'codex-request-home'
-    test_path = test_home / relative
-    test_path.parent.mkdir(parents=True)
+    stage_rollout(rows, test_home, session_id, provider='loom_local')
     if model_cache and model_cache.exists():
         shutil.copy2(model_cache, test_home / 'models_cache.json')
-    test_rows = copy.deepcopy(rows)
-    for row in test_rows:
-        if row['type'] == 'session_meta':
-            row['payload']['model_provider'] = 'loom_local'
-    test_path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in test_rows))
     captured = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -179,15 +282,9 @@ def validate(rows, directory, executable, model=None, model_cache=None, context_
     try:
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     except OSError as error:
-        raise ValueError(f'Local Codex validation needs permission to bind localhost: {error}') from error
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
+        raise loopback_error(error) from error
+    worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
     worker.start()
-    env = os.environ.copy()
-    env['CODEX_HOME'] = str(test_home)
-    for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
-                'http_proxy', 'https_proxy', 'all_proxy'):
-        env.pop(key, None)
-    env['NO_PROXY'] = '127.0.0.1,localhost'
     provider = ('model_providers.loom_local={name="Agent Convert local validation",'
                 f'base_url="http://127.0.0.1:{server.server_port}/v1",wire_api="responses",'
                 'requires_openai_auth=false,supports_websockets=false,request_max_retries=0,stream_max_retries=0}')
@@ -198,10 +295,12 @@ def validate(rows, directory, executable, model=None, model_cache=None, context_
     if context_window:
         command[2:2] = ['-c', 'model_context_window=' + str(int(context_window))]
     try:
-        result = subprocess.run(command, cwd=directory, env=env, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(command, cwd=directory, env=local_env(test_home),
+                                capture_output=True, text=True, timeout=60)
         (directory / 'codex-request.stderr.log').write_text(result.stderr)
         if result.returncode:
             raise ValueError(f'Codex request validation failed: {result.stderr[-1800:].strip()}')
+        verify_resume_events(result.stdout, session_id)
         if len(captured) != 1:
             raise ValueError(f'Expected one local validation request; received {len(captured)}')
         (directory / 'native-request.json').write_text(json.dumps(captured[0], ensure_ascii=False))
@@ -232,9 +331,8 @@ def validate(rows, directory, executable, model=None, model_cache=None, context_
                 elif part.get('type') == 'input_image':
                     content.append(('image', part.get('image_url') or part.get('file_id')))
             return item.get('role'), content
-        expected_messages = [message_signature(row['payload']) for row in rows
-                             if row.get('payload', {}).get('type') == 'message' and
-                             row['payload'].get('content')]
+        expected_messages = [message_signature(payload) for payload in replayed_items(rows)
+                             if payload.get('type') == 'message' and payload.get('content')]
         actual_messages = [message_signature(item) for item in actual if item.get('role')]
         cursor = 0
         for signature in expected_messages:
@@ -245,14 +343,10 @@ def validate(rows, directory, executable, model=None, model_cache=None, context_
             if cursor == len(actual_messages):
                 raise ValueError('Codex omitted or changed a native conversation message')
             cursor += 1
-        for line in result.stdout.splitlines():
-            event = json.loads(line)
-            item = event.get('item', {})
-            if item.get('type') in ('command_execution', 'mcp_tool_call', 'web_search', 'dynamic_tool_call'):
-                raise ValueError('Validation unexpectedly requested a tool')
         images = sum(1 for p in actual_results if isinstance(p.get('output'), list)
                      for item in p['output'] if item.get('type') == 'input_image')
-        return {'nativeLoad': True, 'nativeRequestSerialization': True, 'nativeCalls': len(calls),
+        return {'nativeLoad': True, 'nativeLoadMethod': 'exec resume',
+                'nativeRequestSerialization': True, 'nativeCalls': len(calls),
                 'nativeResults': len(results), 'nativeImages': images,
                 'nativeImageDetailOmissions': image_detail_omissions, 'nativeMessages': len(expected_messages), 'liveModelRecall': False,
                 'historicalToolsRerun': 0, 'externalModelRequests': 0}

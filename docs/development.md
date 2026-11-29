@@ -81,7 +81,11 @@ them; they are not interchangeable with synthetic test fixtures.
 `python3 scripts/install-agent-convert.py --build` builds the current committed
 core with its pinned toolchain in an isolated directory. The installer copies
 that binary and `cli/` under `~/.local/share/agent-convert`, adds a launcher in
-`~/.local/bin`, and installs `skills/agent-session-converter` for Codex discovery.
+`~/.local/bin`, and installs the same skill for Codex, Claude Code, and
+Antigravity under `~/.codex/skills`, `~/.claude/skills`, and `~/.agents/skills`.
+The first two roots honor `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Repeat
+`--harness` to select specific harnesses, or pass `--skills-dir <path>` for a
+single custom skill directory.
 `--core /path/to/loom` reuses a built/released binary. Source edits do not silently
 change an installed core. `agent-convert version` reports the exact core revision.
 

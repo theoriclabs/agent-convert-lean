@@ -9,6 +9,15 @@ lands; move them into a dated version section when publishing a release.
   converters while preserving each format's historical record fields.
 - Preserve custom Codex tool calls and report when Codex omits tool-image
   detail preferences in the serialized request.
+- Convert Antigravity CLI and desktop conversations directly by ID, title, or
+  transcript path. Preserve native tool history, local attachments, the active
+  checkpoint, and available catalog metadata. Use `--snapshot` for live logs.
+- Apply checked Codex image and PDF projection to other imported session formats.
+- Start session handoffs with a shorter skill installed for Codex, Claude Code,
+  and Antigravity. Expose the checked CLI workflow and Antigravity discovery over MCP.
+- Add workspace-scoped `convert --latest` with automatic snapshots, reduce
+  conversion subprocesses, and report timings in receipts. Add fast Codex
+  loading validation alongside full localhost request validation.
 
 ## [0.2.0-preview.6] - 2026-11-25
 

@@ -6,6 +6,7 @@ import LoomConvert.CursorAgent
 import LoomConvert.Hermes
 import LoomConvert.GoogleAiStudio
 import LoomConvert.CursorIde
+import LoomConvert.Antigravity
 import LoomConvert.Wire
 
 /-!
@@ -22,8 +23,7 @@ families accepted by that import boundary. A family passes only through typed
 payload inspection plus exact JSON retention of the complete fixture source
 record used as its witness; retaining only a nested payload is not full-source
 evidence. Labels and text substrings are never sufficient evidence. Loom wire
-has its own explicit row with no harness role vocabulary: it serializes the IR
-and is not an eighth vendor harness.
+has its own explicit row for serialization of the IR.
 -/
 
 namespace AgentConvert.Requirements
@@ -952,6 +952,55 @@ def contextIsolationCursorIdeCheck : Bool :=
       cursorIdeExactRetentionCheck transcript &&
       (violations transcript).isEmpty
 
+private def antigravityRecord
+    (kind source : String) (index : Nat) (content : String) : Json :=
+  Json.mkObj [
+    ("type", Json.str kind), ("source", Json.str source),
+    ("step_index", Json.num index), ("status", Json.str "DONE"),
+    ("created_at", Json.str "2026-01-02T03:04:05Z"),
+    ("content", Json.str content)]
+
+private def antigravityUser : Json :=
+  antigravityRecord "USER_INPUT" "USER_EXPLICIT" 0
+    "<USER_REQUEST>Read the quoted <system>literal</system>.</USER_REQUEST>"
+
+private def antigravityControls : List (String × Json) :=
+  [("DEVELOPER_MESSAGE", antigravityRecord "DEVELOPER_MESSAGE" "SYSTEM" 1 "Developer control"),
+   ("SYSTEM_MESSAGE", antigravityRecord "SYSTEM_MESSAGE" "SYSTEM" 2 "System control"),
+   ("POLICY_UPDATE", antigravityRecord "POLICY_UPDATE" "SYSTEM" 3 "Policy control"),
+   ("FUTURE_STEP", antigravityRecord "FUTURE_STEP" "SYSTEM" 4 "Future control"),
+   ("ERROR_MESSAGE", antigravityRecord "ERROR_MESSAGE" "SYSTEM" 5 "Harness error")]
+
+private def antigravityAssistant : Json :=
+  antigravityRecord "PLANNER_RESPONSE" "MODEL" 6 "Antigravity assistant answer."
+
+private def antigravityRecords : List Json :=
+  [antigravityUser] ++ antigravityControls.map Prod.snd ++ [antigravityAssistant]
+
+private def antigravityIsolationImport : Except String Transcript :=
+  importAntigravity (jsonLines antigravityRecords)
+
+private def antigravityConversationCheck (transcript : Transcript) : Bool :=
+  dialogueEntryCount transcript == 2 && dialogueContainsOnlyText transcript &&
+    dialogueAtoms transcript == [
+      .userText "Read the quoted <system>literal</system>.",
+      .assistantText "Antigravity assistant answer."]
+
+private def antigravityControlIsInert
+    (transcript : Transcript) (kind : String) (raw : Json) : Bool :=
+  transcript.entries.toList.any fun entry =>
+    match entry.payload, entry.disposition with
+    | .event (.custom label actual), .historicalUnverified =>
+      label == ("antigravity." ++ kind) && actual == raw
+    | _, _ => false
+
+private def antigravityFixtureClosed : Bool :=
+  match antigravityIsolationImport with
+  | .error _ => false
+  | .ok transcript =>
+    (violations transcript).isEmpty &&
+      entriesRetainRaw transcript "antigravityRaw" antigravityRecords
+
 /-! ## Closed census -/
 
 inductive ContextIsolationHarness where
@@ -962,12 +1011,13 @@ inductive ContextIsolationHarness where
   | hermes
   | googleAiStudio
   | cursorIde
+  | antigravity
   | loomWire
   deriving Repr, DecidableEq
 
 def ContextIsolationHarness.all : List ContextIsolationHarness := [
   .pi, .claudeCode, .codexCli, .cursorAgent, .hermes,
-  .googleAiStudio, .cursorIde, .loomWire]
+  .googleAiStudio, .cursorIde, .antigravity, .loomWire]
 
 def ContextIsolationHarness.sourceCliName : ContextIsolationHarness -> String
   | .pi => "pi"
@@ -977,6 +1027,7 @@ def ContextIsolationHarness.sourceCliName : ContextIsolationHarness -> String
   | .hermes => "hermes"
   | .googleAiStudio => "google-ai-studio"
   | .cursorIde => "cursor-ide"
+  | .antigravity => "antigravity"
   | .loomWire => "loom"
 
 inductive ContextIsolationRoleFamily where
@@ -1401,6 +1452,29 @@ private def cursorIdeFamilyCells : List ContextIsolationFamilyCell :=
   vendorFamilyCells (importCursorIde contextIsolationCursorIdeFixture)
     cursorIdeFamilyEvidence
 
+private def antigravityFamilyEvidence (transcript : Transcript)
+    (family : ContextIsolationRoleFamily) : ContextIsolationFamilyEvidence :=
+  let retained := entryRetainsExactRaw transcript "antigravityRaw"
+  let control (kind : String) : ContextIsolationFamilyEvidence :=
+    match antigravityControls.find? (fun record => record.1 == kind) with
+    | none => { isolated := false, retainedOrRefusedExactly := false }
+    | some (_, raw) => {
+        isolated := antigravityConversationCheck transcript &&
+          antigravityControlIsInert transcript kind raw,
+        retainedOrRefusedExactly := retained raw }
+  match family with
+  | .conversation => {
+      isolated := antigravityConversationCheck transcript,
+      retainedOrRefusedExactly := retained antigravityUser && retained antigravityAssistant }
+  | .developer => control "DEVELOPER_MESSAGE"
+  | .systemInstructions => control "SYSTEM_MESSAGE"
+  | .policyPermissionConfigurationRuntime => control "POLICY_UPDATE"
+  | .unknownFuture => control "FUTURE_STEP"
+  | .harnessMetaEvent => control "ERROR_MESSAGE"
+
+private def antigravityFamilyCells : List ContextIsolationFamilyCell :=
+  vendorFamilyCells antigravityIsolationImport antigravityFamilyEvidence
+
 private def loomWireFamilyCells : List ContextIsolationFamilyCell :=
   ContextIsolationRoleFamily.all.map loomWireFamilyCell
 
@@ -1486,6 +1560,7 @@ def contextIsolationExpectedRowNames : List String := [
   "hermes",
   "google-ai-studio",
   "cursor-ide",
+  "antigravity",
   "loom-wire-not-a-harness-role-vocabulary"]
 
 def contextIsolationCensusRow :
@@ -1546,6 +1621,14 @@ def contextIsolationCensusRow :
       fixtureClosed := contextIsolationCursorIdeCheck,
       allFamilies := contextIsolationCursorIdeAllFamilies,
       publicAdapterPins := cursorIdeAdapterPins }
+  | .antigravity => {
+      harness := .antigravity,
+      name := "antigravity",
+      hasHarnessRoleVocabulary := true,
+      families := antigravityFamilyCells,
+      fixtureClosed := antigravityFixtureClosed,
+      allFamilies := applicableFamilyCellsPass antigravityFamilyCells,
+      publicAdapterPins := antigravityFixtureClosed }
   | .loomWire => {
       harness := .loomWire,
       name := "loom-wire-not-a-harness-role-vocabulary",

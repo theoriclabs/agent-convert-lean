@@ -1013,7 +1013,7 @@ private inductive KPayload where
   | kenv (blocks : List EnvBlock)
   | ktool (link : CodexToolLink) (content : List UserBlock) (err : ErrorSignal)
       (nativeRaw : Option (String × Json))
-  | kcompaction (summary : String)
+  | kcompaction (summary : String) (tokensBefore : Option Nat)
   | kevent (e : MetaEvent)
   | khistorical (payload : Payload)
 
@@ -1035,6 +1035,7 @@ private structure Kept where
   /-- Exact protocol carriers decode into useful typed syntax for inspection,
   but that syntax is historical and can never become executable on re-export. -/
   historicalCarrier : Bool := false
+  antigravityOpenToolCarrier : Bool := false
   /-- Exact native reasoning payload, reused only while its typed projection is
   unchanged. This preserves encrypted content and adjacent native fields. -/
   nativeReasoningRaw : Option Json := none
@@ -1340,6 +1341,31 @@ private def codexCarrierKind? (payload : Json) : Option String := do
 private def codexCarrierMarkerExact (payload : Json) (kind : String) : Bool :=
   oobj payload codexCarrierMarkerKey == some (Json.mkObj [
     ("protocol", Json.str codexCarrierProtocol), ("kind", Json.str kind)])
+
+/-- Foreign bookkeeping travels on the event channel. A stamped assistant
+message still reaches the resumed model, even if Loom decodes it as inert. -/
+private def codexHistoricalEventPayload (event : MetaEvent) : Json :=
+  Json.mkObj [("type", Json.str "agent_convert_historical_event"),
+    (codexCarrierMarkerKey, codexMarker "historical_event"),
+    ("event", codexHistoricalMetaEventJson event)]
+
+private def parseCodexHistoricalEvent? (payload : Json) : Option MetaEvent := do
+  let event ← oobj payload "event" >>= parseCodexHistoricalMetaEvent?
+  guard (payload == codexHistoricalEventPayload event)
+  pure event
+
+private def codexAntigravityOpenToolPayload (block : AssistantBlock) : Json :=
+  Json.mkObj [("type", Json.str "agent_convert_antigravity_open_tool"),
+    (codexCarrierMarkerKey, codexMarker "antigravity_open_tool"),
+    ("call", codexHistoricalAssistantBlockJson block)]
+
+private def parseCodexAntigravityOpenTool? (payload : Json) : Option AssistantBlock := do
+  let block ← oobj payload "call" >>= parseCodexHistoricalAssistantBlock?
+  match block with
+  | .toolCall _ _ _ =>
+      guard (payload == codexAntigravityOpenToolPayload block)
+      pure block
+  | _ => none
 
 /-- Reasoning without OpenAI `encrypted_content` cannot be replayed: Responses
 accepts it in one request, then refuses to chain from that response
@@ -1732,7 +1758,9 @@ private def adaptRecords (records : List Json) (carrierSessionSelfIdentified : B
             kept := kept.push { (mkKept payload none role message.text none) with
               retainedMessage := some message.raw }
         else
-          kept := kept.push { (mkKept (.kcompaction checkpoint.summary) ts .assistant "" none) with
+          let tokens := if carrierSessionSelfIdentified then
+              (Loom.Ops.codexAntigravityCheckpointTokens? p).getD none else none
+          kept := kept.push { (mkKept (.kcompaction checkpoint.summary tokens) ts .assistant "" none) with
             nativeCompactionRaw := some j }
         lastChannel := "compacted"
       else
@@ -2099,7 +2127,15 @@ private def adaptRecords (records : List Json) (carrierSessionSelfIdentified : B
         "Codex event_msg has no object payload; complete record retained outside dialogue")
     else if ty == "event_msg" then
       let pt := (ostr p "type").getD ""
-      if pt == "item_completed" && ((completionKinds[idx]?).getD none).isSome then
+      if let some event := (if carrierSessionSelfIdentified then parseCodexHistoricalEvent? p else none) then
+        kept := kept.push { (mkKept (.kevent event) ts .assistant "" none) with
+          historicalCarrier := true }
+        lastChannel := "event_msg"
+      else if let some block := (if carrierSessionSelfIdentified then parseCodexAntigravityOpenTool? p else none) then
+        kept := kept.push { (mkKept (.kassistant [block]) ts .assistant "" none) with
+          historicalCarrier := true, antigravityOpenToolCarrier := true }
+        lastChannel := "event_msg"
+      else if pt == "item_completed" && ((completionKinds[idx]?).getD none).isSome then
         match (completionKinds[idx]?).getD none with
         | some .mirror => notes := notes.push (mkNote .dedupDropped idx
             "item_completed text mirrors an adjacent response_item; raw event retained on that entry")
@@ -2308,7 +2344,7 @@ private def buildEntries (kept : Array Kept) : Array Entry :=
           match resolution with
           | .linked cref => Payload.envMsg [EnvBlock.toolResult cref content err]
           | .inert label raw => Payload.envMsg [EnvBlock.unmodeled label raw]
-      | .kcompaction summary => Payload.compaction summary .unknownPrefix none
+      | .kcompaction summary tokens => Payload.compaction summary .unknownPrefix tokens
       | .khistorical payload => payload
     let sourceTimestamp := match k.timeProvenance with
       | some provenance => provenance.sourceTimestamp
@@ -2325,6 +2361,7 @@ private def buildEntries (kept : Array Kept) : Array Entry :=
       (match k.nativeToolRaw with
         | some raw => [(codexNativeToolRawRecordKey, raw)]
         | none => []) ++
+      (if k.antigravityOpenToolCarrier then [("antigravity_open_tool", Json.bool true)] else []) ++
       (if k.commandCompletions.isEmpty then [] else
         [("codex_command_completions", Json.arr k.commandCompletions),
          ("codex_command_completion_indices", Json.arr (k.commandCompletionIndices.map (fun index => Json.num (Lean.JsonNumber.fromNat index))))]) ++
@@ -3965,11 +4002,19 @@ private def codexAssistantMessageRecord (content : Array Json) : Json :=
 
 private def assistantStandaloneRecord? (t : Transcript) (entryIdx blockIdx : Nat) :
     AssistantBlock → Option Json
-  | .toolCall name args rawId =>
+  | block@(.toolCall name args rawId) =>
       match nativeCallRecordAt? t entryIdx blockIdx name args rawId with
       | some record => some record
-      | none => some (codexAssistantCarrier "tool_call"
-          (historicalToolCallText entryIdx blockIdx name args rawId))
+      | none =>
+          let antigravity := (t.entries[entryIdx]?).any (fun entry =>
+            entry.origin.format == .antigravity ||
+              (entry.origin.format == .codexCli &&
+                (entry.origin.extras >>= fun extras => obool extras "antigravity_open_tool") == some true))
+          if antigravity && (Loom.Ops.openCalls t).contains (entryIdx, blockIdx) then
+            some (Json.mkObj [("type", Json.str "event_msg"),
+              ("payload", codexAntigravityOpenToolPayload block)])
+          else some (codexAssistantCarrier "tool_call"
+            (historicalToolCallText entryIdx blockIdx name args rawId))
   | .thinking text signature =>
       match exactImportedReasoningPayload? t entryIdx blockIdx text signature with
       | some raw => some (respItem raw)
@@ -4044,15 +4089,25 @@ private def exactImportedCompactionPayload? (entry : Entry) : Option Json := do
   guard (entry.disposition == EntryDisposition.native)
   guard (entry.origin.format == Format.codexCli)
   guard (entry.origin.sourceRef.startsWith "entry")
-  let summary <- match entry.payload with
-    | .compaction summary .unknownPrefix none => some summary
+  let (summary, tokens) <- match entry.payload with
+    | .compaction summary .unknownPrefix tokens => some (summary, tokens)
     | _ => none
   let extras <- entry.origin.extras
   let raw <- oobj extras codexCompactionRawRecordKey
   guard (codexCompactedRecordValid raw)
   let payload <- oobj raw "payload"
   guard (ostr payload "message" == some summary)
+  guard ((Loom.Ops.codexAntigravityCheckpointTokens? payload).getD none == tokens)
   pure payload
+
+private def activeAntigravityCheckpointPayload? (t : Transcript) (index : Nat)
+    (entry : Entry) : Option Json := do
+  guard (index == 0 && entry.origin.format == .antigravity && t.origin.format == .antigravity)
+  guard ((t.origin.extras >>= fun extras => obool extras "active_context") == some true)
+  match entry.payload with
+  | .compaction summary .unknownPrefix tokens =>
+      some (Loom.Ops.codexAntigravityCheckpointPayload summary tokens)
+  | _ => none
 
 /-- Public per-entry preflight predicate for Codex compaction export. Historical
 entries are representable by the inert typed carrier; Codex-origin native
@@ -4082,7 +4137,10 @@ tool result becomes its own record (Codex's one-item-per-record stream). -/
 private def entryToRecords (t : Transcript) (entryIdx : Nat) (e : Entry) : List Json :=
   if e.disposition == EntryDisposition.historicalUnverified &&
       !historicalPayloadUsesSpecializedCarrier e.payload then
-    [historicalEntryRecord e.payload]
+    match e.payload with
+    | .event event => [Json.mkObj [("type", Json.str "event_msg"),
+        ("payload", codexHistoricalEventPayload event)]]
+    | _ => [historicalEntryRecord e.payload]
   else match e.payload with
   -- Empty payloads have no dialogue to display. Preserve role/position in
   -- envelope metadata instead of manufacturing converter-authored prose.
@@ -4136,7 +4194,8 @@ private def entryToRecords (t : Transcript) (entryIdx : Nat) (e : Entry) : List 
               ("role", Json.str roleLabel),
               ("content", Json.arr textItems.toArray)])]
   | Payload.compaction _ _ _ =>
-      match exactImportedCompactionPayload? e with
+      match (exactImportedCompactionPayload? e).orElse (fun _ =>
+          activeAntigravityCheckpointPayload? t entryIdx e) with
       | some payload => [Json.mkObj [
           ("type", Json.str "compacted"), ("payload", payload)]]
       | none => [historicalEntryRecord e.payload]
@@ -7462,11 +7521,11 @@ def codexStructuredEventsUseInertCarrierTwoHops : Bool :=
       match parseCodexSession first, importCodexCli first with
       | .ok (_, firstRecords), .ok firstImport =>
           let strippedFirst := stripCodexEntryOriginMetadata firstImport
-          codexResponseCarrierKinds firstRecords == ["entry", "entry", "entry", "entry"] &&
+          firstRecords.length == 5 &&
           (firstRecords.filter (fun record =>
-            ostr record "type" == some "event_msg")).all (fun record =>
-              (oobj record "payload" >>= fun payload => ostr payload "type") ==
-                some "agent_message") &&
+            ostr record "type" == some "event_msg" &&
+              (oobj record "payload" >>= parseCodexHistoricalEvent?).isSome)).length == 4 &&
+          !(firstRecords.any (fun record => ostr record "type" == some "response_item")) &&
           codexStructuredEventsShape strippedFirst &&
           strippedFirst.entries.all (fun entry =>
             entry.disposition == EntryDisposition.historicalUnverified) &&
@@ -7482,6 +7541,44 @@ def codexStructuredEventsUseInertCarrierTwoHops : Bool :=
       | _, _ => false
 
 example : codexStructuredEventsUseInertCarrierTwoHops = true := by native_decide
+
+private def codexAntigravityActiveContextFixture : Transcript :=
+  let source : Origin := { format := .antigravity, sourceRef := "test-antigravity" }
+  let events := ["SYSTEM_MESSAGE", "ERROR_MESSAGE", "CONVERSATION_HISTORY"].map
+    (fun kind => MetaEvent.custom ("antigravity." ++ kind) (Json.mkObj [("type", Json.str kind)]))
+  let payloads := [.compaction "reported checkpoint" .unknownPrefix (some 42),
+      .userMsg [.text "active question"]] ++
+    (events ++ [MetaEvent.modelChange (some "old model") (some "new model")]).map Payload.event ++
+    [.assistantMsg [.text "active answer"]]
+  { codexEnvironmentCarrierTwinFixture with
+    origin := { source with extras := some (codexTargetTestExtras.setObjVal! "active_context" (Json.bool true)) },
+    entries := payloads.zipIdx.toArray.map (fun (payload, index) =>
+      { payload, origin := source, parent := if index == 0 then none else some (index - 1),
+        disposition := match payload with | .event _ => .historicalUnverified | _ => .native }),
+    activeLeaf := some (payloads.length - 1) }
+
+private def codexAntigravityActiveContextRoundTrips : Bool :=
+  let source := codexAntigravityActiveContextFixture
+  match exportCodexCliChecked source with
+  | .error _ => false
+  | .ok output => match parseCodexSession output, importCodexCli output, importCodexCliActive output with
+    | .ok (_, records), .ok full, .ok active =>
+        (records.filterMap (fun record =>
+          if ostr record "type" == some "compacted" then oobj record "payload" else none)) ==
+          [Loom.Ops.codexAntigravityCheckpointPayload "reported checkpoint" (some 42)] &&
+        (records.filterMap (fun record => do
+          guard (ostr record "type" == some "response_item")
+          let payload ← oobj record "payload"
+          oarr payload "content" >>= codexAllText)) == ["active question", "active answer"] &&
+        full.entries.map (fun entry => codexHistoricalPayloadJson entry.payload) ==
+          source.entries.map (fun entry => codexHistoricalPayloadJson entry.payload) &&
+        full.entries.map (·.disposition) == source.entries.map (·.disposition) &&
+        (active.entries[0]?).any (fun entry => match entry.payload with
+          | .userMsg [.text "reported checkpoint"] => true
+          | _ => false)
+    | _, _, _ => false
+
+example : codexAntigravityActiveContextRoundTrips = true := by native_decide
 
 private def codexNativeToolRecordType? (record : Json) : Option String := do
   guard (ostr record "type" == some "response_item")

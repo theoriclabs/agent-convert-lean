@@ -2409,6 +2409,10 @@ private def importPasses : Except String Transcript -> Bool
   | .ok t => (violations t).isEmpty
   | .error _ => false
 
+private def antigravityFixture : String := String.intercalate "\n" [
+  "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"step_index\":0,\"created_at\":\"2026-01-02T03:04:05Z\",\"content\":\"<USER_REQUEST>Read the recorded fixture.</USER_REQUEST>\"}",
+  "{\"type\":\"PLANNER_RESPONSE\",\"source\":\"MODEL\",\"status\":\"DONE\",\"step_index\":1,\"created_at\":\"2026-01-02T03:04:06Z\",\"content\":\"The fixture is ready.\"}"]
+
 private def declaredSourceImportWitnesses :
     List (String × Except String Transcript) := [
   ("loom", importLoomWire (exportLoomWire validReferenceTranscript)),
@@ -2418,7 +2422,8 @@ private def declaredSourceImportWitnesses :
   ("cursor-agent", importCursorAgent cursorAgentFixture),
   ("hermes", importHermes hermesFixture),
   ("google-ai-studio", importGoogleAiStudio gaisFixture),
-  ("cursor-ide", importCursorIde cursorIdeFixture)]
+  ("cursor-ide", importCursorIde cursorIdeFixture),
+  ("antigravity", importAntigravity antigravityFixture)]
 
 /-- One checked witness for every declared pure importer. Cursor IDE's SQLite
 actuator is separately exercised by the release script; this list checks its
@@ -2535,8 +2540,8 @@ private def allDeclaredTargetsHaveDisposition (source : Transcript) : Bool :=
   ["loom", "pi", "claude", "codex", "cursor-agent"].all fun target =>
     targetPreservesRefusesOrDisclosesLoss target source
 
-/-- Finite pairwise evidence over one checked fixture for each of the eight
-declared source importers and all five declared targets. A cell passes only if
+/-- Finite pairwise evidence over one checked fixture for each declared source
+importer and all five declared targets. A cell passes only if
 the target artifact re-imports with equal content plus the explicit state
 relation above (full audit equality for Loom wire), or the semantic loss gate
 names a destructive obligation for that prepared target. Missing launch
@@ -2633,6 +2638,7 @@ def previewRequiredSuccessMatrix : List (String × Bool) :=
     (importCodexCli previewCodexContinuationFixture)
   let previewHermes := importHermes previewHermesContinuationFixture
   let previewGais := importGoogleAiStudio previewGaisContinuationFixture
+  let antigravity := importAntigravityActive antigravityFixture
   [
     ("claude-to-pi", requiredConversionSucceeds "claude" "pi" previewClaude),
     ("codex-to-pi", requiredConversionSucceeds "codex" "pi" previewCodex),
@@ -2642,6 +2648,12 @@ def previewRequiredSuccessMatrix : List (String × Bool) :=
       requiredConversionSucceeds "claude" "codex" previewClaude),
     ("codex-to-claude",
       previewCodexClaudeTranslationSucceeds previewCodex),
+    ("antigravity-to-codex",
+      requiredConversionSucceeds "antigravity" "codex" antigravity),
+    ("antigravity-to-claude",
+      requiredConversionSucceeds "antigravity" "claude" antigravity),
+    ("antigravity-to-loom", requiredConversionSucceeds "antigravity" "loom"
+      (importAntigravity antigravityFixture) true),
     ("pi-to-pi", requiredConversionSucceeds "pi" "pi" pi true),
     ("claude-to-claude",
       requiredConversionSucceeds "claude" "claude" previewClaude true),

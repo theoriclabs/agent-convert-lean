@@ -205,14 +205,40 @@ private def codexReplacementHistoryValid (history : Array Lean.Json) : Bool :=
       codexCompactionSignatureItemValid signature &&
         reversedMessages.all codexCompactionMessageItemValid
 
+/-- An imported Antigravity checkpoint has a recorded summary and no Codex
+provider ciphertext. Project that summary into native replacement history and
+keep the recorded token count in an extension field. -/
+def codexAntigravityCheckpointPayload (summary : String) (tokensBefore : Option Nat) : Lean.Json :=
+  Lean.Json.mkObj [
+    ("message", Lean.Json.str summary),
+    ("replacement_history", Lean.Json.arr #[Lean.Json.mkObj [
+      ("type", Lean.Json.str "message"), ("role", Lean.Json.str "user"),
+      ("content", Lean.Json.arr #[Lean.Json.mkObj [
+        ("type", Lean.Json.str "input_text"), ("text", Lean.Json.str summary)]])]]),
+    ("_agent_convert", Lean.Json.mkObj [
+      ("protocol", Lean.Json.str "agent-convert.codex-carriers.v1"),
+      ("kind", Lean.Json.str "antigravity_checkpoint"),
+      ("tokensBefore", tokensBefore.map Lean.Json.num |>.getD Lean.Json.null)])]
+
+def codexAntigravityCheckpointTokens? (payload : Lean.Json) : Option (Option Nat) := do
+  let summary ← jsonString? payload "message"
+  let marker ← jsonObject? payload "_agent_convert"
+  let raw ← (marker.getObjVal? "tokensBefore").toOption
+  let tokens ← match raw with
+    | .null => some none
+    | _ => some <$> raw.getNat?.toOption
+  guard (payload == codexAntigravityCheckpointPayload summary tokens)
+  pure tokens
+
 private def codexCompactedPayloadValid (payload : Lean.Json) : Bool :=
-  codexCompactionOnlyObjectKeys payload ["message", "replacement_history",
+  (codexAntigravityCheckpointTokens? payload).isSome ||
+  (codexCompactionOnlyObjectKeys payload ["message", "replacement_history",
       "window_number", "first_window_id", "previous_window_id", "window_id"] &&
     (jsonString? payload "message").isSome &&
     (jsonArray? payload "replacement_history").any codexReplacementHistoryValid &&
     (payload.getObjVal? "window_number" >>= Lean.Json.getNat?).toOption.any (· > 0) &&
     ["first_window_id", "previous_window_id", "window_id"].all (fun key =>
-      (jsonString? payload key).any (fun value => !value.isEmpty))
+      (jsonString? payload key).any (fun value => !value.isEmpty)))
 
 private def codexCompactionTimeProvenanceJson?
     (time : Time) (sourceTimestamp : Option String) : Option Lean.Json :=
@@ -268,12 +294,13 @@ private def codexNativeCompactionExportable (entry : Entry) : Bool :=
     entry.origin.format == Format.codexCli &&
     entry.origin.sourceRef.startsWith "entry" &&
     match entry.payload with
-    | .compaction summary .unknownPrefix none =>
+    | .compaction summary .unknownPrefix tokens =>
         (entry.origin.extras >>= fun extras =>
           jsonObject? extras "raw_compaction_record").any (fun record =>
             codexCompactedRecordValid record &&
               (jsonObject? record "payload").any (fun payload =>
-                jsonString? payload "message" == some summary))
+                jsonString? payload "message" == some summary &&
+                  (codexAntigravityCheckpointTokens? payload).getD none == tokens))
     | _ => false
 
 /-- Policy-side Codex compaction predicate. Historical compactions use the
@@ -496,6 +523,7 @@ private def piProviderAvailable (t : Transcript) (entry : Entry) : Bool :=
   nonemptyString? t.env.provider ||
   match t.origin.format with
   | .claudeCode | .codexCli | .googleAiStudio | .cursorAgent | .cursorIde | .hermes => true
+  | .antigravity => false -- A recorded model ID does not establish its provider.
   | _ => false
 
 private def piCustomEventRoundTrips

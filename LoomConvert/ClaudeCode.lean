@@ -631,12 +631,25 @@ private def cClaudeImageSource? (mime locator : String) : Option Json :=
               ("type", Json.str "file"), ("file_id", Json.str fileId.toString)])
         | none => none
 
+private def cClaudeUserMediaBlock? (mime locator : String) : Option Json := do
+  if mime != "application/pdf" then
+    let source ← cClaudeImageSource? mime locator
+    return Json.mkObj [("type", Json.str "image"), ("source", source)]
+  let data ← locator.dropPrefix? "data:application/pdf;base64,"
+  guard (!data.isEmpty)
+  pure (Json.mkObj [
+    ("type", Json.str "document"),
+    ("source", Json.mkObj [
+      ("type", Json.str "base64"),
+      ("media_type", Json.str mime),
+      ("data", Json.str data.toString)])])
+
 /-- A missing readable projection says nothing about whether the tool ran.
 The original encrypted/unsupported block is retained in record metadata. -/
 private def cUnavailableResultPlaceholder? : UserBlock → Option Json
   | .text _ => none
   | .media mime locator =>
-      if (cClaudeImageSource? mime locator).isSome then none else some (Json.mkObj [
+      if (cClaudeUserMediaBlock? mime locator).isSome then none else some (Json.mkObj [
         ("type", Json.str "text"),
         ("text", Json.str s!"[output not retained in a displayable form: {mime}]")])
   | .unmodeled label _ => some (Json.mkObj [
@@ -4129,7 +4142,7 @@ that serialize a containing line stamp its block index for marked decoding. -/
 def claudeUserBlockToJson : UserBlock → Json
   | UserBlock.text s => Json.mkObj [("type", Json.str "text"), ("text", Json.str s)]
   | UserBlock.media mime locator =>
-      (cClaudeImageBlock? mime locator).getD (Json.mkObj [
+      (cClaudeUserMediaBlock? mime locator).getD (Json.mkObj [
         ("type", Json.str "text"),
         ("text", Json.str (claudeMediaCarrierText mime locator))])
   | UserBlock.unmodeled label raw => Json.mkObj [
@@ -4478,7 +4491,7 @@ private def cClaudeTargetToolAt?
 private def cNativeResultContentValid (content : List UserBlock) : Bool :=
   content.all (fun block => match block with
     | .text _ => true
-    | .media mime locator => (cClaudeImageSource? mime locator).isSome ||
+    | .media mime locator => (cClaudeUserMediaBlock? mime locator).isSome ||
         (cUnavailableResultPlaceholder? block).isSome
     | .unmodeled _ _ => (cUnavailableResultPlaceholder? block).isSome)
 
@@ -4688,7 +4701,8 @@ private def cMediaSupported (mime locator : String) : Bool :=
   (cClaudeImageSource? mime locator).isSome
 
 private def cUserBlockNeedsCarrier (block : UserBlock) : Bool :=
-  (Block.commonNeedsCarrier block cMediaSupported).getD false
+  (Block.commonNeedsCarrier block
+    (fun mime locator => (cClaudeUserMediaBlock? mime locator).isSome)).getD false
 
 private def cAssistantBlockNeedsCarrier
     (t : Transcript) (entry blockIndex : Nat) (block : AssistantBlock) : Bool :=
@@ -4796,6 +4810,7 @@ private def cToolSourceFormatName : Format → String
   | .hermes => "hermes"
   | .googleAiStudio => "gais"
   | .openCode => "opencode"
+  | .antigravity => "antigravity"
   | .other name => name
 
 /-- Preserve the exact foreign spelling/input beside a translated native

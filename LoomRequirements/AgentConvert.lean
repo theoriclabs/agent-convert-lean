@@ -157,7 +157,7 @@ censuses. Prose descriptions are explanatory; these closed lists are the
 machine-readable meaning of "declared source" and "declared target". -/
 def declaredSourceCliNames : List String := [
   "loom", "pi", "claude", "codex", "cursor-agent", "hermes",
-  "google-ai-studio", "cursor-ide"]
+  "google-ai-studio", "cursor-ide", "antigravity"]
 
 def declaredTargetCliNames : List String := [
   "loom", "pi", "claude", "codex", "cursor-agent"]

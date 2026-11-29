@@ -4,9 +4,8 @@
  * control plane for agent transcript operations: search, projection,
  * conversion, inspection, detection, and identity.
  *
- * Zero dependencies. Speaks newline-delimited JSON-RPC 2.0 over stdio, the MCP
- * stdio transport. It shells out to the pinned `loom` binary; it never parses
- * transcripts itself, so the Lean core stays the single source of truth.
+ * Zero dependencies. Speaks newline-delimited JSON-RPC 2.0 over stdio. It
+ * delegates session handoffs to agent-convert and raw operations to Loom.
  *
  * Binary resolution: $LOOM_BIN, else ../.lake/build/bin/loom next to this file,
  * else `loom` on PATH.
@@ -17,6 +16,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -32,32 +32,86 @@ function resolveLoom() {
   return "loom";
 }
 const LOOM = resolveLoom();
+const installedAgentConvert = join(homedir(), ".local", "bin", "agent-convert");
+const AGENT_CONVERT = process.env.AGENT_CONVERT_BIN ||
+  (existsSync(installedAgentConvert) ? installedAgentConvert : "agent-convert");
 
-/** Run loom with argv; resolve to { code, stdout, stderr }. Never rejects. */
-function runLoom(args) {
+function run(executable, args) {
   return new Promise((resolve) => {
     execFile(
-      LOOM,
+      executable,
       args,
       { maxBuffer: 256 * 1024 * 1024, encoding: "utf8" },
       (err, stdout, stderr) => {
         resolve({
           code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
           stdout: stdout ?? "",
-          stderr: stderr ?? "",
+          stderr: stderr || (err && typeof err.code !== "number" ? err.message : ""),
         });
       },
     );
   });
 }
 
-/** Build the loom argv for a tool call and run it. */
+const runLoom = (args) => run(LOOM, args);
+const runAgentConvert = (args) => run(AGENT_CONVERT,
+  process.env.LOOM_BIN ? ["--core", process.env.LOOM_BIN, ...args] : args);
+
+const HANDOFF_TARGETS = ["loom", "pi", "claude", "codex", "cursor-agent", "opencode"];
+const LATEST_STORES = ["codex", "claude", "pi", "antigravity", "antigravity-cli", "antigravity-desktop"];
+const ANTIGRAVITY_SURFACES = ["cli", "desktop"];
+
+function antigravityCommand(dataDir) {
+  return dataDir ? ["antigravity", "--data-dir", String(dataDir)] : ["antigravity"];
+}
+
+/** Delegate each tool to its CLI with explicit arguments. */
 async function callLoom(tool, a = {}) {
   const flags = [];
   const opt = (name, val) => {
     if (val !== undefined && val !== null && val !== "") flags.push(name, String(val));
   };
   switch (tool) {
+    case "agent_convert": {
+      if (Boolean(a.input) === (a.latest === true)) {
+        throw new Error("Supply either input or latest: true");
+      }
+      if (!HANDOFF_TARGETS.includes(a.target)) throw new Error("Unsupported or missing target");
+      opt("--cwd", a.targetCwd);
+      opt("--provider", a.targetProvider);
+      opt("--model", a.targetModel);
+      opt("--session-id", a.targetSessionId);
+      opt("--name", a.name);
+      opt("--surface", a.surface);
+      opt("--store", a.store);
+      opt("--validation", a.validation);
+      if (a.latest === true) flags.push("--latest");
+      if (a.snapshot === true) flags.push("--snapshot");
+      if (a.install === true) flags.push("--install");
+      if (a.withSubagents === true) flags.push("--with-subagents");
+      if (a.allowEmptyDialogue === true) flags.push("--allow-empty-dialogue");
+      if (a.json !== false) flags.push("--json");
+      const positional = a.latest === true ? [a.target] : [String(a.input), a.target];
+      if (a.output) positional.push(String(a.output));
+      return runAgentConvert(["convert", ...flags, "--", ...positional]);
+    }
+    case "agent_find":
+      if (!String(a.query ?? "").trim()) throw new Error("query is required");
+      opt("--store", a.store);
+      opt("--cwd", a.cwd);
+      opt("--limit", a.limit);
+      if (a.json !== false) flags.push("--json");
+      return runAgentConvert(["find", ...flags, "--", String(a.query)]);
+    case "antigravity_list":
+      opt("--surface", a.surface);
+      opt("--cwd", a.cwd);
+      opt("--limit", a.limit);
+      return runAgentConvert([...antigravityCommand(a.dataDir), "list", "--json", ...flags]);
+    case "antigravity_show":
+      if (!a.input) throw new Error("conversation UUID is required");
+      opt("--surface", a.surface);
+      opt("--tail", a.tail);
+      return runAgentConvert([...antigravityCommand(a.dataDir), "show", "--json", ...flags, "--", String(a.input)]);
     case "loom_version":
       return runLoom(["version", "--json"]);
     case "loom_search": {
@@ -105,6 +159,75 @@ async function callLoom(tool, a = {}) {
 
 const TOOLS = [
   {
+    name: "agent_convert",
+    description: "Convert an agent session with the installed CLI. Supports checked Codex and Claude installation, attachments, validation, snapshots, and Antigravity discovery. Codex and Claude install to their native stores when output is omitted.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        input: { type: "string", description: "Session ID, transcript path, or unique search query." },
+        latest: { type: "boolean", description: "Select the newest session in the workspace." },
+        store: { type: "string", enum: LATEST_STORES, description: "Scope latest selection to a source store." },
+        target: { type: "string", enum: HANDOFF_TARGETS },
+        output: { type: "string", description: "Export to this file." },
+        targetCwd: { type: "string", description: "Target workspace. Also filters latest selection." },
+        targetProvider: { type: "string" },
+        targetModel: { type: "string" },
+        targetSessionId: { type: "string" },
+        name: { type: "string", description: "Name for a native Codex installation." },
+        surface: { type: "string", enum: ANTIGRAVITY_SURFACES },
+        validation: { type: "string", enum: ["native", "fast", "artifact"] },
+        snapshot: { type: "boolean", description: "Capture a session's completed prefix." },
+        install: { type: "boolean", description: "Install in Codex in addition to exporting." },
+        withSubagents: { type: "boolean" },
+        allowEmptyDialogue: { type: "boolean" },
+        json: { type: "boolean", description: "Emit a conversion receipt (default true)." },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "agent_find",
+    description: "Search native stores and the Antigravity CLI and desktop catalog from agent-convert.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        store: { type: "string", enum: [...LATEST_STORES, "cursor-agent", "hermes"] },
+        cwd: { type: "string" },
+        limit: { type: "integer", minimum: 1 },
+        json: { type: "boolean" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "antigravity_list",
+    description: "List recent Antigravity conversations with UUIDs, surfaces, workspaces, and transcript paths.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dataDir: { type: "string", description: "Antigravity data directory override." },
+        surface: { type: "string", enum: ANTIGRAVITY_SURFACES },
+        cwd: { type: "string" },
+        limit: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "antigravity_show",
+    description: "Inspect an Antigravity conversation and optionally read its recent dialogue.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dataDir: { type: "string", description: "Antigravity data directory override." },
+        input: { type: "string", description: "Full conversation UUID." },
+        surface: { type: "string", enum: ANTIGRAVITY_SURFACES },
+        tail: { type: "integer", minimum: 0 },
+      },
+      required: ["input"],
+    },
+  },
+  {
     name: "loom_search",
     description:
       "Search agent transcripts across every local store (codex, claude, pi, cursor-agent, hermes). Case-insensitive AND-of-tokens over the canonical IR projection. Returns JSON rows: {store, file, role, index, snippet}. Scope with store/limit for speed.",
@@ -136,7 +259,7 @@ const TOOLS = [
   {
     name: "loom_convert",
     description:
-      "Convert a session (id or path) to another harness: loom, pi, claude, codex, cursor-agent, opencode. Writes to output if given, else stdout (claude installs when output omitted). Refuses lossy/destructive conversions.",
+      "Raw Loom conversion for adapter inspection and explicit timestamps. Use agent_convert for a checked session handoff.",
     inputSchema: {
       type: "object",
       properties: {
@@ -159,7 +282,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        format: { type: "string", description: "Source format (claude, codex, pi, cursor-agent, hermes, gais, opencode, loom)." },
+        format: { type: "string", description: "Source format, including antigravity, cursor-ide, and loom." },
         input: { type: "string", description: "File path." },
         json: { type: "boolean", description: "JSON (default true)." },
       },

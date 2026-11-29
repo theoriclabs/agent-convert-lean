@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -20,6 +21,7 @@ import claude_results
 import claude_cleanup
 import pdf_results
 import rich_content
+import session_latest
 
 VERSION = '0.1.0'
 TARGETS = ('claude', 'codex', 'pi', 'cursor-agent', 'opencode', 'loom')
@@ -96,33 +98,64 @@ def settings(path):
         return value
 
 
-def search(core, query, store=None, cwd=None, limit=20):
+def search(core, query, store=None, cwd=None, limit=20, *, invoke=run):
     command = [core, 'search', query, '--json', '--limit', str(limit)]
     if store:
         command += ['--store', store]
     if cwd:
         command += ['--cwd', cwd]
-    output = run(command)
+    output = invoke(command)
     return [json.loads(line) for line in output.splitlines() if line.startswith('{')]
 
 
-def resolve(core, reference):
+def resolve(core, reference, surface=None, *, invoke=run):
     candidate = Path(reference).expanduser()
     if candidate.is_file():
-        return candidate.resolve()
-    if re.fullmatch(r'[0-9a-fA-F-]{36}', reference):
+        path = candidate.resolve()
+        thread = None
+        if path.name in antigravity.LOG_NAMES:
+            root = antigravity.data_root().resolve()
+            if path.is_relative_to(root):
+                thread = antigravity.thread_for_path(path, antigravity.catalog(root))
+        if thread and surface is not None and thread.surface != surface:
+            raise ValueError(f'Antigravity transcript belongs to the {thread.surface} surface, not {surface}')
+        return path, thread
+    threads = antigravity.catalog(antigravity.data_root())
+    if (ident := antigravity.thread_id(reference)) is not None:
+        matches = [thread for thread in threads if thread.id == ident and surface in (None, thread.surface)]
         roots = [(Path.home() / '.claude/projects', f'{reference}.jsonl'),
                  (Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))) / 'sessions', f'*{reference}.jsonl'),
                  (Path.home() / '.pi/agent/sessions', f'*{reference}.jsonl')]
-        matches = sorted({path.resolve() for root, pattern in roots if root.exists()
-                          for path in root.rglob(pattern) if path.is_file()})
+        paths = {path.resolve() for root, pattern in roots if surface is None and root.exists()
+                 for path in root.rglob(pattern) if path.is_file()}
     else:
-        matches = sorted({Path(hit['file']).resolve() for hit in search(core, reference, limit=200)})
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
+        store = f'antigravity-{surface}' if surface else None
+        matches = [thread for thread, _ in antigravity.matching_threads(threads, reference, store, None, 200)]
+        paths = {Path(hit['file']).resolve() for hit in search(core, reference, limit=200, invoke=invoke)} if surface is None else set()
+    paths.difference_update(thread.transcript.resolve() for thread in matches if thread.transcript)
+    count = len(matches) + len(paths)
+    if count == 1:
+        if paths:
+            return paths.pop(), None
+        thread = matches[0]
+        if thread.transcript is None:
+            raise ValueError(f'Antigravity {thread.surface} conversation {thread.id} has no local JSONL transcript')
+        return thread.transcript.resolve(), thread
+    if not count:
         raise ValueError(f'No session matches {reference!r}; provide a transcript path or use agent-convert find')
-    raise ValueError('Multiple sessions match; select a path:\n' + '\n'.join(str(path) for path in matches[:20]))
+    choices = [str(path) for path in sorted(paths)] + [
+        f'Antigravity {thread.surface} {thread.id}: {thread.title or thread.transcript or "no local transcript"}'
+        for thread in matches]
+    raise ValueError('Multiple sessions match; select a path or use --surface cli or --surface desktop '
+                     'for Antigravity:\n' + '\n'.join(choices[:20]))
+
+
+def resolve_conversion_source(core, args, *, invoke=run):
+    if args.latest:
+        workspace = Path(args.cwd or '.').expanduser().resolve()
+        return session_latest.resolve(workspace, args.store, args.surface)
+    source, thread = resolve(core, args.source, args.surface, invoke=invoke)
+    return source, thread, 'antigravity' if thread else None
 
 
 def audit_source_tools(transcript, rows, ledger):
@@ -131,6 +164,8 @@ def audit_source_tools(transcript, rows, ledger):
     source_calls = {}
     source_results = {}
     for entry in transcript['entries']:
+        if entry.get('disposition', 'native') != 'native':
+            continue
         payload = entry['payload']
         if payload['type'] == 'assistantMsg':
             for block in payload['blocks']:
@@ -145,14 +180,25 @@ def audit_source_tools(transcript, rows, ledger):
                         source_results.setdefault(call['id'], []).append(block)
     mappings = {row.get('payload', {}).get('call_id'): row.get('_agent_convert_call_id', {}).get('source')
                 for row in rows if row.get('_agent_convert_call_id')}
-    projected = {document['callId'] for document in ledger}
+    antigravity_source = transcript['origin']['format'] == 'antigravity'
+    if antigravity_source:
+        expected_ids = source_calls.keys() & source_results.keys()
+        emitted_ids = {mappings.get(call['call_id']) or call['call_id'] for call in calls}
+        if emitted_ids != expected_ids:
+            raise ValueError('Native Codex history did not retain every recorded Antigravity tool pair')
     for call in calls:
         source_id = mappings.get(call['call_id']) or call['call_id']
         originals = source_calls.get(source_id, [])
         if len(originals) != 1:
             raise ValueError(f'Native call does not uniquely identify a source call: {source_id}')
         original = originals[0]
-        if call.get('name') != original['name'] or json.loads(call['arguments']) != original['arguments']:
+        if call['type'] == 'custom_tool_call':
+            arguments = {'patch' if call['name'] == 'apply_patch' else 'input': call['input']}
+        else:
+            arguments = call['arguments']
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments)
+        if call.get('name') != original['name'] or arguments != original['arguments']:
             raise ValueError(f'Native call changed source name or arguments: {source_id}')
     for result in results:
         source_id = mappings.get(result['call_id']) or result['call_id']
@@ -166,11 +212,7 @@ def audit_source_tools(transcript, rows, ledger):
         expected = []
         for index, block in enumerate(original):
             if index in documents:
-                document = documents[index]
-                expected.append({'type': 'input_text', 'text': document['replacementText']})
-                for page in document['pageFiles']:
-                    expected.append({'type': 'input_image', 'image_url': 'data:image/png;base64,' +
-                                     __import__('base64').b64encode(Path(page).read_bytes()).decode()})
+                expected.extend(pdf_results.native_items(documents[index]))
             elif block['type'] == 'text':
                 expected.append({'type': 'input_text', 'text': block['text']})
             elif block['type'] == 'media':
@@ -181,22 +223,34 @@ def audit_source_tools(transcript, rows, ledger):
                 raise ValueError(f'No exact native projection for source result block: {source_id}')
         if actual != expected:
             raise ValueError(f'Native result changed source content or block order: {source_id}')
+        if antigravity_source:
+            marker = result.get('_agent_convert', {})
+            error = dict(originals[0]['error'])
+            if error['kind'] == 'unrecorded':
+                matches = marker.get('kind') == 'tool_result_unrecorded'
+            else:
+                error['isError'] = error['isError'] == 'true'
+                matches = marker.get('kind') == 'tool_result_error' and marker.get('error') == error
+            if not matches:
+                raise ValueError(f'Native result changed the recorded error signal: {source_id}')
     # Literal source prose is allowed; generated tool-carrier prose is not.
     literal = {block['text'] for entry in transcript['entries']
                if entry['payload']['type'] in ('userMsg', 'assistantMsg')
                for block in entry['payload']['blocks'] if block['type'] == 'text'}
-    emitted_text = [block.get('text', '') for row in rows if row.get('payload', {}).get('type') == 'message'
-                    for block in row['payload'].get('content', [])]
-    for text in emitted_text:
+    messages = [item for item in codex_native.replayed_items(rows) if item.get('type') == 'message']
+    emitted_text = [(message.get('role'), block['text']) for message in messages
+                    for block in message.get('content', []) if 'text' in block]
+    for _, text in emitted_text:
         if text.startswith(('[Historical tool call', '[Historical tool result')) and text not in literal:
             raise ValueError('Generated tool-carrier prose appeared in model-facing dialogue')
-    for role in ('userMsg', 'assistantMsg'):
+    for role, target_role in (('userMsg', 'user'), ('assistantMsg', 'assistant')):
         latest = next((entry for entry in reversed(transcript['entries'])
                        if entry['payload']['type'] == role and
+                       entry.get('disposition', 'native') == 'native' and
                        any(block['type'] == 'text' for block in entry['payload']['blocks'])), None)
         if latest:
             for block in latest['payload']['blocks']:
-                if block['type'] == 'text' and block['text'] not in emitted_text:
+                if block['type'] == 'text' and (target_role, block['text']) not in emitted_text:
                     raise ValueError(f'Latest source {role} text was lost')
     return {'sourceArgumentsAndResults': True, 'latestDialogueRetained': True}
 
@@ -225,10 +279,10 @@ def session_title(source):
     return custom or title or source.stem
 
 
-SNAPSHOT_FORMATS = ('codex', 'claude')
+SNAPSHOT_FORMATS = ('codex', 'claude', 'antigravity')
 
 
-def complete_records(data):
+def complete_records(data, *, strict=False):
     """Complete JSONL records; a running writer may be partway through its final append."""
     lines = data.splitlines(keepends=True)
     records = []
@@ -238,13 +292,15 @@ def complete_records(data):
         try:
             row = json.loads(line)
         except ValueError:
-            row = None
+            if index != len(lines) - 1 or (strict and line.endswith(b'\n')):
+                raise ValueError(f'Malformed source JSONL record at line {index + 1}') from None
+            return records, True
         if not isinstance(row, dict):
-            if index != len(lines) - 1:
-                raise ValueError('Malformed record before the end of the source session')
-            break
+            if strict or index != len(lines) - 1:
+                raise ValueError(f'Expected a source JSONL object at line {index + 1}')
+            return records, True
         records.append((row, line if line.endswith(b'\n') else line + b'\n'))
-    return records
+    return records, False
 
 
 def tool_records(source_format, row):
@@ -285,7 +341,13 @@ def snapshot_file(source_format, source, destination):
     record are left out; no result is invented for it. Earlier turns are copied
     unchanged, so their recorded outcomes keep their source representation.
     """
-    records = complete_records(source.read_bytes())
+    if source_format == 'antigravity':
+        records, partial = complete_records(antigravity.capture_log(source), strict=True)
+        end, running = antigravity.pending_tail([row for row, _ in records])
+        if not end:
+            raise ValueError('Antigravity snapshot has no completed records')
+        return publish_snapshot(destination, records, end, running, partial)
+    records, partial = complete_records(source.read_bytes())
     start = max((i for i, (row, _) in enumerate(records) if starts_turn(source_format, row)), default=0)
     end = len(records)
     while True:
@@ -300,20 +362,46 @@ def snapshot_file(source_format, source, destination):
     for row, _ in records[end:]:
         calls, _, names = tool_records(source_format, row)
         running += [names.get(call) or 'tool' for call in calls if call not in recorded]
+    return publish_snapshot(destination, records, end, running, partial)
+
+
+def publish_snapshot(destination, records, end, running, partial):
     captured = b''.join(line for _, line in records[:end])
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('xb') as output:
         output.write(captured)
     return {'records': end, 'omittedRecords': len(records) - end, 'runningToolCalls': running,
+            'partialRecordOmitted': partial,
             'sha256': hashlib.sha256(captured).hexdigest()}
 
 
-def take_snapshot(core, source, directory):
+def detect_source(core, source, directory, *, snapshot=False, invoke=run):
+    def detect(path):
+        detected = json_document(invoke([core, 'detect', path, '--json']))
+        return detected.get('format') or detected.get('detectedFormat')
+
+    try:
+        return detect(source)
+    except ValueError as error:
+        if source.suffix != '.jsonl':
+            raise
+        try:
+            records, partial = complete_records(source.read_bytes(), strict=True)
+        except ValueError:
+            raise error from None
+        if not records or not partial:
+            raise
+        if not snapshot:
+            raise ValueError(f'{error}. Use --snapshot to convert the complete JSONL records') from None
+        probe = directory / 'detect-prefix.jsonl'
+        probe.write_bytes(b''.join(line for _, line in records))
+        return detect(probe)
+
+
+def take_snapshot(source_format, source, directory):
     """Capture a possibly running session, with its Claude subagent sidecars, for conversion."""
-    detected = json_document(run([core, 'detect', source, '--json']))
-    source_format = detected.get('format') or detected.get('detectedFormat')
     if source_format not in SNAPSHOT_FORMATS:
-        raise ValueError(f'--snapshot supports Codex and Claude sessions, not {source_format}')
+        raise ValueError(f'--snapshot supports Codex, Claude, and Antigravity sessions, not {source_format}')
     path = directory / source.name
     snapshot = snapshot_file(source_format, source, path)
     children = source.with_suffix('') / 'subagents'
@@ -329,9 +417,15 @@ def take_snapshot(core, source, directory):
     return snapshot
 
 
+def capture_if_requested(source, source_format, directory, args):
+    if args.snapshot or (args.latest and source_format in SNAPSHOT_FORMATS):
+        return take_snapshot(source_format, source, directory)
+    return None
+
+
 def snapshot_receipt(snapshot, source, initial_hash):
     public = {key: value for key, value in snapshot.items() if key != 'path'}
-    public['sourceChangedDuringConversion'] = digest(source) != initial_hash
+    public['sourceChangedDuringConversion'] = not source_matches(source, initial_hash)
     return public
 
 
@@ -341,7 +435,66 @@ def snapshot_line(snapshot):
         running = sorted(set(snapshot['runningToolCalls']))
         line += f" Left out the last {snapshot['omittedRecords']} records of the turn in progress"
         line += f", from the running {', '.join(running)} call onward." if running else '.'
+    if snapshot['partialRecordOmitted']:
+        line += ' Left out a partially written final record.'
     return line + ' Later source activity is not included.'
+
+
+def source_matches(source, initial_hash):
+    try:
+        return digest(source) == initial_hash
+    except FileNotFoundError:
+        return False
+
+
+def capture_antigravity(source, directory, initial_hash):
+    data = antigravity.capture_log(source, allow_partial=False)
+    if hashlib.sha256(data).hexdigest() != initial_hash:
+        raise ValueError('Antigravity source changed while capturing it. Use --snapshot to convert its completed records')
+    captured = directory / source.name
+    captured.write_bytes(data)
+    return captured
+
+
+def enrich_antigravity(transcript, source, thread):
+    source_metadata = {}
+    if thread:
+        source_metadata.update(sourceSessionId=thread.id, sourceSurface=thread.surface)
+        if thread.title:
+            source_metadata['sourceTitle'] = thread.title
+        if thread.workspaces:
+            transcript['env']['cwd'] = thread.workspaces[0]
+    elif source.name in antigravity.LOG_NAMES:
+        if (ident := antigravity.thread_id(antigravity.conversation_directory(source).name)) is not None:
+            source_metadata['sourceSessionId'] = ident
+    if 'sourceSessionId' in source_metadata:
+        transcript['env']['sessionId'] = source_metadata['sourceSessionId']
+        transcript['origin']['rawId'] = source_metadata['sourceSessionId']
+    if source_metadata:
+        transcript['origin'].setdefault('extras', {})['antigravitySource'] = source_metadata.copy()
+    uris, unavailable = antigravity.inline_media(transcript)
+    source_metadata['sourceLocalAttachments'] = len(uris)
+    if uris:
+        source_metadata['sourceAttachmentUris'] = uris
+    if unavailable:
+        source_metadata['sourceUnavailableAttachments'] = unavailable
+    return source_metadata
+
+
+def prepare_source(core, captured, target, archive, candidate, options, expected, invoke):
+    command = [core, 'convert', captured, target]
+    if candidate is not None:
+        command.append(candidate)
+    command += ['--prepare-source', archive, '--json', *options]
+    if expected:
+        command += ['--expect-source', expected]
+    try:
+        return json_document(invoke(command))
+    except ValueError as error:
+        # Older loom.cli.v1 binaries recognize convert but lack staged preparation.
+        if not str(error).startswith('invocation error: unknown or incomplete option: --prepare-source\n'):
+            raise
+        return None
 
 
 def parse_args(argv=None):
@@ -358,9 +511,15 @@ def parse_args(argv=None):
     find.add_argument('--limit', type=int, default=20)
     find.add_argument('--json', action='store_true')
     antigravity.add_commands(sub.add_parser('antigravity', help='Find and resume Antigravity conversations'))
-    convert = sub.add_parser('convert', help='Convert a session; installs Codex or Claude when output is omitted')
-    convert.add_argument('source', help='Session ID, transcript path, or unambiguous search query')
-    convert.add_argument('target', choices=TARGETS)
+    convert = sub.add_parser('convert', help='Convert a session; installs Codex or Claude when output is omitted',
+                             usage='%(prog)s [options] SOURCE TARGET [OUTPUT]\n'
+                                   '       %(prog)s --latest [options] TARGET [OUTPUT]')
+    convert.add_argument('source', nargs='?', help='Session ID, transcript path, or unambiguous search query')
+    convert.add_argument('--latest', action='store_true',
+                         help='Use the most recently updated session in this workspace and snapshot live formats')
+    convert.add_argument('--store', choices=session_latest.STORES, help='Restrict --latest to a source session store')
+    convert.add_argument('--surface', choices=antigravity.STORES, help='Restrict Antigravity lookup to the CLI or desktop store')
+    convert.add_argument('target', nargs='?', help='Destination harness: ' + ', '.join(TARGETS))
     convert.add_argument('output', nargs='?', type=Path)
     convert.add_argument('--install', action='store_true', help='Install a Codex conversion even with an output path')
     convert.add_argument('--model')
@@ -371,8 +530,8 @@ def parse_args(argv=None):
     convert.add_argument('--codex', default='codex', help='Codex executable for native validation')
     convert.add_argument('--codex-home', type=Path,
                          default=Path(os.environ.get('CODEX_HOME', str(Path.home() / '.codex'))))
-    convert.add_argument('--validation', choices=('native', 'artifact'), default='native',
-                         help='Native Codex loading and local request serialization, or artifact checks only')
+    convert.add_argument('--validation', choices=tuple(codex_native.VALIDATION_LABELS), default='native',
+                         help='Codex checks: native request serialization (default), fast runtime loading, or artifact only')
     convert.add_argument('--with-subagents', action='store_true')
     convert.add_argument('--allow-empty-dialogue', action='store_true')
     convert.add_argument('--json', action='store_true', help='Emit one machine-readable receipt')
@@ -380,57 +539,167 @@ def parse_args(argv=None):
                          help='Convert a session that may still be running: use the records completed so far, '
                               'leaving out a tool call still in progress and everything after it')
     convert.add_argument('--keep-work', action='store_true', help='Retain intermediate conversion files on success')
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == 'convert':
+        if args.latest:
+            if args.output is not None:
+                convert.error('--latest takes TARGET and optional OUTPUT, without a source reference')
+            args.source, args.target, args.output = None, args.source, Path(args.target) if args.target else None
+            if args.cwd is not None:
+                args.cwd = str(Path(args.cwd).expanduser().resolve())
+        elif args.store:
+            convert.error('--store requires --latest')
+        elif args.source is None:
+            convert.error('a source reference or --latest is required')
+        if args.target not in TARGETS:
+            convert.error('specify one target: ' + ', '.join(TARGETS))
+    return args
 
 
 def convert(core, args):
-    source = resolve(core, args.source)
-    initial_hash = digest(source)
+    started = time.monotonic()
+    core_elapsed = 0
+    core_processes = 0
+
+    def invoke(command, **kwargs):
+        nonlocal core_elapsed, core_processes
+        invocation_started = time.monotonic()
+        core_processes += 1
+        try:
+            return run(command, **kwargs)
+        finally:
+            core_elapsed += time.monotonic() - invocation_started
+
+    def timings():
+        return {'totalMs': round((time.monotonic() - started) * 1000),
+                'loomMs': round(core_elapsed * 1000), 'loomProcesses': core_processes}
+
     if args.output and args.output.expanduser().exists():
         raise ValueError(f'Output already exists: {args.output}')
     if args.install and args.target != 'codex':
         raise ValueError('--install currently applies to Codex; omit output to install Claude')
     if args.output is None and args.target not in ('codex', 'claude'):
         raise ValueError(f'{args.target} requires an output path; native installation is supported for Codex and Claude')
+    if args.target == 'codex':
+        codex_native.preflight(args.codex, args.validation)
+    source, thread, source_format = resolve_conversion_source(core, args, invoke=invoke)
+    initial_hash = digest(source)
     directory = Path(tempfile.mkdtemp(prefix='agent-convert-'))
     successful = False
     try:
-        # Every later step reads `captured`: the source itself, or a fixed snapshot of it.
-        snapshot = take_snapshot(core, source, directory / 'snapshot') if args.snapshot else None
+        if args.snapshot and source_format is None:
+            source_format = detect_source(core, source, directory, snapshot=True, invoke=invoke)
+        snapshot = capture_if_requested(source, source_format, directory / 'snapshot', args)
         captured = snapshot['path'] if snapshot else source
-        session_id = args.session_id or str(uuid.uuid4())
+        if source_format == 'antigravity' and snapshot is None:
+            captured = capture_antigravity(source, directory, initial_hash)
+        session_id = args.session_id
+        if session_id is None:
+            identifier = uuid.uuid4()
+            session_id = f'ses_{identifier.hex}' if args.target == 'opencode' else str(identifier)
         options = ['--target-session-id', session_id]
         if args.with_subagents:
             options += ['--with-subagents']
         if args.allow_empty_dialogue:
             options += ['--allow-empty-dialogue']
-        for flag, value in (('--target-model', args.model), ('--target-provider', args.provider), ('--target-cwd', args.cwd)):
+        target_cwd = args.cwd or (thread.workspaces[0] if thread and thread.workspaces else None)
+        for flag, value in (('--target-model', args.model), ('--target-provider', args.provider), ('--target-cwd', target_cwd)):
             if value:
                 options += [flag, value]
-        if args.target == 'claude' and args.output is None:
+        install_claude = args.target == 'claude' and args.output is None
+        if install_claude:
             projects = Path(os.environ.get('CLAUDE_PROJECTS', str(Path.home() / '.claude/projects')))
-            # The core can replace an explicitly reused ID. This installed CLI
-            # publishes fresh sessions and must refuse that before delegating.
+            # Refuse a reused ID before delegating to the core’s native installer.
             if str(uuid.UUID(session_id)) != session_id.lower():
                 raise ValueError('Claude target session ID must be a canonical UUID')
             existing = next(projects.rglob(session_id + '.jsonl'), None) if projects.exists() else None
             if existing is not None:
                 raise ValueError(f'Claude session ID already exists: {existing}')
-            # A Codex snapshot enters the core directly, retaining active-context selection.
-            output = run([core, 'convert', captured, 'claude'] + options + ['--json'])
-            summary = json_document(output)
+            if snapshot is None and not source_matches(source, initial_hash):
+                raise ValueError('Source changed during conversion. Use --snapshot to convert its completed records')
+        configured = settings(args.codex_home / 'config.toml') if args.target == 'codex' else {}
+        if args.target == 'codex':
+            if not args.model and configured.get('model'):
+                options += ['--target-model', configured['model']]
+            if not args.provider:
+                options += ['--target-provider', configured.get('model_provider', 'openai')]
+        archive = directory / 'source.loom.json'
+        candidate = None if install_claude else directory / 'converted.jsonl'
+        try:
+            summary = prepare_source(core, captured, args.target, archive, candidate, options, source_format, invoke)
+        except ValueError as error:
+            if snapshot is None and source.suffix == '.jsonl' and 'cannot detect source format' in str(error):
+                try:
+                    records, partial = complete_records(source.read_bytes(), strict=True)
+                except ValueError:
+                    raise error from None
+                if records and partial:
+                    raise ValueError(f'{error}. Use --snapshot to convert the complete JSONL records') from None
+            raise
+        if summary is None:
+            # A previous loom.cli.v1 build can use the established explicit conversion path.
+            detected_format = detect_source(core, captured, directory, invoke=invoke)
+            if source_format and source_format != detected_format:
+                raise ValueError(f'Expected source format {source_format}, detected {detected_format}')
+            source_format = detected_format
+            if source_format == 'antigravity':
+                if snapshot is None and captured == source:
+                    captured = capture_antigravity(source, directory, initial_hash)
+                archive_options = ['--active-context'] if args.target != 'loom' else []
+                invoke([core, 'convert', 'antigravity', 'loom', captured, archive] + archive_options)
+            elif args.target == 'codex' and source_format != 'codex':
+                subagents = '--with-subagents' if args.with_subagents else '--no-subagents'
+                invoke([core, 'convert', captured, 'loom', archive, subagents])
+        else:
+            source_format = summary['from']
+
+        transcript = None
+        ledger = []
+        rich_ledger = []
+        recovered_results = []
+        source_metadata = {}
+        conversion_source = captured
+        if archive.is_file():
+            transcript = json.loads(archive.read_text())
+            conversion_source = archive
+            if source_format == 'antigravity':
+                source_metadata = enrich_antigravity(transcript, source, thread)
+                if args.target != 'loom' and target_cwd is None:
+                    options += ['--target-cwd', str(Path.cwd())]
+                archive.write_text(json.dumps(transcript, ensure_ascii=False), encoding='utf-8')
+            if args.target == 'codex':
+                if source_format == 'claude':
+                    transcript, recovered_results = claude_results.recover(core, captured, transcript, directory, invoke)
+                prepared, ledger = pdf_results.project(transcript, directory / 'attachments')
+                prepared, rich_ledger = rich_content.project(prepared)
+                if ledger or rich_ledger or recovered_results:
+                    conversion_source = directory / 'prepared.loom.json'
+                    conversion_source.write_text(json.dumps(prepared, ensure_ascii=False))
+            summary = None
+        if summary is None:
+            command = [core, 'convert', conversion_source, args.target]
+            if candidate is not None:
+                command.append(candidate)
+            if install_claude and snapshot is None and not source_matches(source, initial_hash):
+                raise ValueError('Source changed during conversion. Use --snapshot to convert its completed records')
+            summary = json_document(invoke(command + ['--json', *options]))
+
+        if install_claude:
             installed_path = Path(summary['output'])
-            quiet_reasoning = claude_cleanup.clean_file(installed_path)
-            if snapshot is None and digest(source) != initial_hash:
+            quiet_reasoning = claude_cleanup.clean_file(
+                installed_path, render_tool_wrappers=source_format != 'antigravity')
+            if snapshot is None and not source_matches(source, initial_hash):
                 raise ValueError(f'Source changed during conversion; installed snapshot: {installed_path}. '
                                  'The session is probably still running; use --snapshot to convert its completed records')
             cwd = summary.get('targetCwd') or summary.get('cwd')
             receipt = {'cliVersion': VERSION, 'source': str(source), 'target': 'claude',
-                       'sessionId': session_id, 'conversion': summary,
+                       'sourceFormat': source_format, **source_metadata,
+                       'sessionId': session_id, 'conversion': summary, 'core': summary.get('core'),
                        'reasoningRecordsMovedToMetadata': quiet_reasoning,
                        'sourceSnapshotSha256': snapshot['sha256'] if snapshot else initial_hash,
                        'outputSha256': digest(installed_path),
-                       'resumeCommand': 'cd ' + shlex.quote(cwd) + ' && ' + shlex.join(['claude', '--resume', session_id])}
+                       'resumeCommand': 'cd ' + shlex.quote(cwd) + ' && ' + shlex.join(['claude', '--resume', session_id]),
+                       'timing': timings()}
             if snapshot:
                 receipt['snapshot'] = snapshot_receipt(snapshot, source, initial_hash)
             with Path(str(installed_path) + '.conversion.json').open('x') as stream:
@@ -444,50 +713,24 @@ def convert(core, args):
                 print(receipt['resumeCommand'])
             successful = True
             return
-        detected = json_document(run([core, 'detect', captured, '--json']))
-        source_format = detected.get('format') or detected.get('detectedFormat')
-        configured = settings(args.codex_home / 'config.toml') if args.target == 'codex' else {}
-        if args.target == 'codex':
-            if not args.model and configured.get('model'):
-                options += ['--target-model', configured['model']]
-            if not args.provider:
-                options += ['--target-provider', configured.get('model_provider', 'openai')]
-        transcript = None
-        ledger = []
-        rich_ledger = []
-        recovered_results = []
-        conversion_source = captured
-        if args.target == 'codex' and source_format == 'claude':
-            # Only Claude is projected through the archive. Codex continuation
-            # sources always go directly through the core's active-context import.
-            archive = directory / 'source.loom.json'
-            run([core, 'convert', captured, 'loom', archive,
-                 '--with-subagents' if args.with_subagents else '--no-subagents'])
-            transcript = json.loads(archive.read_text())
-            transcript, recovered_results = claude_results.recover(core, captured, transcript, directory, run)
-            prepared, ledger = pdf_results.project(transcript, directory / 'attachments')
-            prepared, rich_ledger = rich_content.project(prepared)
-            conversion_source = archive
-            if ledger or rich_ledger or recovered_results:
-                conversion_source = directory / 'prepared.loom.json'
-                conversion_source.write_text(json.dumps(prepared, ensure_ascii=False))
-        candidate = directory / 'converted.jsonl'
-        summary = json_document(run([core, 'convert', conversion_source, args.target, candidate, '--json'] + options))
         receipt = {'cliVersion': VERSION, 'source': str(source),
                    'sourceSha256': snapshot['sha256'] if snapshot else initial_hash,
                    'sourceFormat': source_format, 'target': args.target, 'sessionId': session_id,
-                   'core': json_document(run([core, 'version', '--json'])), 'conversion': summary,
+                   'core': summary.get('core') or json_document(invoke([core, 'version', '--json'])),
+                   'conversion': summary,
                    'recoveredResults': len(recovered_results),
                    'sourceImages': sum(r['kind'] == 'image' for r in rich_ledger),
                    'peerMessages': sum(r['kind'] == 'peer' for r in rich_ledger),
                    'structuredToolReferences': sum(r['kind'] == 'tool_reference' for r in rich_ledger),
                    'pdfDocuments': len(ledger), 'pdfPages': sum(len(d['pageFiles']) for d in ledger),
                    'verification': {'liveModelRecall': False}}
+        receipt.update(source_metadata)
         if args.target == 'codex':
             rows = [json.loads(line) for line in candidate.read_text().splitlines() if line.strip()]
             pdf_results.attach(rows, ledger)
             rich_content.attach(rows, rich_ledger)
             claude_results.attach(rows, recovered_results)
+            rows = rich_content.refresh_display_twins(rows, [record['marker'] for record in ledger + rich_ledger])
             calls, results = codex_native.history(rows)
             if len(calls) != summary['toolCallsEmittedNative'] or len(results) != summary['toolResultsEmitted']:
                 raise ValueError('Native history counts disagree with converter summary')
@@ -497,16 +740,21 @@ def convert(core, args):
                                  'to continue such a session after its first tool call (issue #30). Update the Loom core')
             if transcript is not None:
                 receipt['verification'].update(audit_source_tools(transcript, rows, ledger))
+            header = codex_native.verify_artifact_identity(rows, session_id, summary.get('targetCwd'))
+            receipt['verification']['validationMode'] = args.validation
             if args.validation == 'native':
                 receipt['verification'].update(codex_native.validate(rows, directory, args.codex, summary.get('targetModel'),
                     args.codex_home / 'models_cache.json', configured.get('model_context_window')))
+            elif args.validation == 'fast':
+                receipt['verification'].update(codex_native.validate_load(rows, directory, args.codex))
             else:
                 receipt['verification']['nativeLoad'] = False
                 receipt['verification']['nativeRequestSerialization'] = False
-            candidate.write_text(''.join(json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n' for row in rows))
+            candidate.write_text(''.join(map(codex_native.artifact_line, rows)))
         if args.target == 'claude':
-            receipt['reasoningRecordsMovedToMetadata'] = claude_cleanup.clean_file(candidate)
-        if snapshot is None and digest(source) != initial_hash:
+            receipt['reasoningRecordsMovedToMetadata'] = claude_cleanup.clean_file(
+                candidate, render_tool_wrappers=source_format != 'antigravity')
+        if snapshot is None and not source_matches(source, initial_hash):
             raise ValueError('Source changed during conversion; the session is probably still running. '
                              'Use --snapshot to convert its completed records, or retry after the turn finishes')
         if snapshot:
@@ -546,9 +794,9 @@ def convert(core, args):
             with (asset_directory / pdf.name).open('xb') as output:
                 output.write(pdf.read_bytes())
         receipt.update({'outputs': [str(p) for p in destinations], 'attachments': str(asset_directory),
-                        'outputSha256': digest(candidate), 'sourceUnchanged': digest(source) == initial_hash})
+                        'outputSha256': digest(candidate), 'sourceUnchanged': source_matches(source, initial_hash)})
         if ledger:
-            receipt['adaptations'] = ['Recorded PDF results contain extracted text and page images; original PDF bytes are retained in metadata and attachments.']
+            receipt['adaptations'] = ['Recorded PDFs contain extracted text and page images; original PDF bytes are retained in metadata and attachments.']
         if receipt['verification'].get('nativeImageDetailOmissions'):
             receipt.setdefault('adaptations', []).append(
                 'Codex omits recorded tool-image detail preferences in serialized requests; '
@@ -566,9 +814,8 @@ def convert(core, args):
             if digest(destination) != receipt['outputSha256']:
                 raise ValueError(f'Published artifact checksum mismatch: {destination}')
         if install:
-            header = next(row['payload'] for row in rows if row['type'] == 'session_meta')
             cwd = header['cwd']
-            name = args.name or session_title(captured) + ' (converted)'
+            name = args.name or source_metadata.get('sourceTitle') or session_title(captured) + ' (converted)'
             try:
                 codex_native.name_session(args.codex, args.codex_home, session_id, name, directory)
                 receipt['registeredName'] = name
@@ -588,6 +835,7 @@ def convert(core, args):
             receipt['nextCommand'] = shlex.join(['opencode', 'import', str(destinations[0])])
         elif args.target == 'pi':
             receipt['nextCommand'] = shlex.join(['pi', '--session', str(destinations[0])])
+        receipt['timing'] = timings()
         for destination in destinations:
             with Path(str(destination) + '.conversion.json').open('x') as output:
                 json.dump(receipt, output, indent=2, ensure_ascii=False)
@@ -603,7 +851,7 @@ def convert(core, args):
                 print(snapshot_line(snapshot))
             if args.target == 'codex':
                 print(f'Native tool history: {len(calls)} calls, {len(results)} results; PDF attachments: {len(ledger)}')
-                print('Validation: ' + ('native loading and local request serialization' if args.validation == 'native' else 'artifact checks only'))
+                print('Validation: ' + codex_native.VALIDATION_LABELS[args.validation])
             print(receipt.get('resumeCommand') or receipt.get('nextCommand') or '')
         successful = True
     finally:

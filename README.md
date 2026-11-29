@@ -20,12 +20,16 @@ python3 scripts/install-agent-convert.py --build
 agent-convert find "distinctive words"
 agent-convert convert <session-id-or-path> codex --name "My conversation"
 agent-convert convert <session-id-or-path> claude
-# For a Claude or Codex session that is still running:
+agent-convert convert --latest codex --cwd . --store antigravity
+# For a Claude, Codex, or Antigravity session that is still running:
 agent-convert convert <session-id> codex --snapshot
 ```
 
-This installs `~/.local/bin/agent-convert` and the discoverable
-`agent-session-converter` skill. No output path installs a new Codex or Claude
+This installs `~/.local/bin/agent-convert` and publishes the
+`agent-session-converter` skill to Codex, Claude Code, and Antigravity. Repeat
+`--harness codex`, `--harness claude`, or `--harness antigravity` to select
+destinations. Use `--skills-dir` for a single custom skills directory.
+No output path installs a new Codex or Claude
 session and prints its resume command. Other targets require an output path;
 Codex also supports file exports with an optional `--install`.
 
@@ -36,7 +40,12 @@ It restores unambiguous retained results omitted by Claude’s parent walk, audi
 source arguments/results, and validates the actual native request through a
 localhost test provider before publication. It never reruns historical tools or
 calls an external model for validation. Codex conversions and file exports include a checksum-bound
-conversion receipt. Use `--json` for one machine-readable receipt.
+conversion receipt. Use `--json` to read the receipt and its timing and Loom process counts.
+
+`--latest` selects by transcript modification time among sessions with a recorded
+workspace in the requested directory, which defaults to the current directory.
+Use `--store` to choose Codex, Claude, Pi, or an Antigravity store. Codex, Claude,
+and Antigravity use a snapshot of their completed records for this selection.
 
 Codex may omit recorded tool-image `detail` preferences when serializing a
 request. Validation records that specific omission in the receipt while keeping
@@ -46,10 +55,16 @@ Claude exports keep unavailable reasoning in metadata rather than inserting
 placeholder assistant messages. Native tool transport envelopes are rendered
 as readable output, with exact originals retained in a metadata sidecar.
 
-`agent-convert doctor` checks the installation. PDF results require Poppler;
-native Codex validation requires the Codex CLI. `--validation artifact` explicitly
-selects reduced verification. The installer builds committed source in isolation
+`agent-convert doctor` checks the installation. PDF results require Poppler.
+Codex defaults to `--validation native` with local request serialization.
+`--validation fast` checks that Codex can open the result without a loopback
+provider. `--validation artifact` checks the generated history alone. The
+installer builds committed source in isolation
 and keeps an installed core independent of unfinished checkout edits.
+
+To measure six representative file exports locally, run
+`python3 scripts/benchmark-agent-convert.py --budget-seconds 5`. Add
+`--validation native` to include Codex's loopback request validation.
 
 ## Quick start
 
@@ -101,8 +116,23 @@ loom text <session-id-or-file>   # JSON rows for indexing
 
 ### Google Antigravity
 
-The installed `agent-convert` CLI can inspect local Antigravity CLI and desktop
-threads. Use `--surface` on thread commands or `--store` on `find` to narrow results.
+The installed `agent-convert` CLI can convert local Antigravity CLI and desktop
+threads by UUID, an unambiguous title or keyword query, or a `transcript_full.jsonl`
+path. When the catalog has them, it uses the recorded workspace and title as
+defaults. Add `--surface cli` or `--surface desktop` to select a surface.
+When the catalog has no workspace, conversion uses the current directory.
+
+```sh
+agent-convert convert "Homepage Redesign And Simplification" codex
+agent-convert convert <conversation-id> claude --surface cli --snapshot
+agent-convert convert /path/to/transcript_full.jsonl loom archive.loom.json
+```
+
+Continuation uses the latest checkpoint summary and subsequent records. A Loom
+archive keeps the full transcript. Conversion resolves recorded local image and
+PDF attachments and reports missing or unreadable files.
+
+Use `--surface` on thread commands or `--store` on `find` to narrow discovery.
 
 ```sh
 agent-convert antigravity list --json

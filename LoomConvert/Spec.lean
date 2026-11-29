@@ -6,6 +6,9 @@ open Loom
 
 structure CliOptions where
   tsParity     : Bool := false
+  activeContext : Bool := false
+  prepareSource : Option String := none
+  expectedSource : Option String := none
   /-- `none` = default policy (`resolveWithSubagents`); `some` = explicit flag. -/
   withSubagents : Option Bool := none
   json         : Bool := false

@@ -5,7 +5,7 @@ import re
 import hashlib
 
 
-def clean(rows):
+def clean(rows, *, render_tool_wrappers=True):
     rows = copy.deepcopy(rows)
     archived = []
     removed = {}
@@ -65,12 +65,17 @@ def clean(rows):
                 marker[key] = adjusted
         if not kept:
             removed[row['uuid']] = row.get('parentUuid')
-    for row in rows:
+    # Antigravity results already carry the exact recorded output, including
+    # literal JSON that happens to look like a historical Codex wrapper.
+    for row in rows if render_tool_wrappers else ():
         marker = row.get('_agent_convert', {})
         if marker.get('protocol') != 'agent-convert.claude-carriers.v1':
             continue
-        for block in row.get('message', {}).get('content', []):
-            if block.get('type') != 'tool_result' or not isinstance(block.get('content'), list):
+        content = row.get('message', {}).get('content')
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') != 'tool_result' or not isinstance(block.get('content'), list):
                 continue
             original = copy.deepcopy(row)
             changed = False
@@ -125,11 +130,11 @@ def clean(rows):
     return output, archived
 
 
-def clean_file(path):
+def clean_file(path, *, render_tool_wrappers=True):
     from pathlib import Path
     path = Path(path)
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    cleaned, archived = clean(rows)
+    cleaned, archived = clean(rows, render_tool_wrappers=render_tool_wrappers)
     if archived:
         archive = Path(str(path) + '.reasoning-provenance.json')
         previous = json.loads(archive.read_text()).get('records', []) if archive.exists() else []

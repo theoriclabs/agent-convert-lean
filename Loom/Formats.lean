@@ -7,6 +7,7 @@ import Loom.Formats.CursorIde
 import Loom.Formats.Hermes
 import Loom.Formats.GoogleAiStudio
 import Loom.Formats.OpenCode
+import Loom.Formats.Antigravity
 
 /-!
 # Loom — the format registry
@@ -35,6 +36,7 @@ def supports : Format → Concept → Support
   | .hermes,         c => Formats.Hermes.supports c
   | .googleAiStudio, c => Formats.GoogleAiStudio.supports c
   | .openCode,       c => Formats.OpenCode.supports c
+  | .antigravity,    c => Formats.Antigravity.supports c
   | .other _,        _ => .unverified
 
 /-- Concepts degraded or dropped when converting `src → tgt`.

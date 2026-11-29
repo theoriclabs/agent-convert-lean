@@ -471,8 +471,9 @@ def readSidecarChildMetadata (metaPath : System.FilePath) :
 each as a `sidechain`/`detached` thread with the child's entries appended.
 Sessions with no `subagents/` dir return the main transcript unchanged
 (identical to `importClaudeCode`). -/
-def importClaudeSessionWithSubagents (sessionFile : System.FilePath) : IO (Except String Transcript) := do
-  let mainText ← IO.FS.readFile sessionFile
+def importClaudeSessionWithSubagents (sessionFile : System.FilePath)
+    (contents : Option String := none) : IO (Except String Transcript) := do
+  let mainText ← contents.elim (IO.FS.readFile sessionFile) pure
   match importClaudeCode mainText with
   | .error e => pure (.error e)
   | .ok main => do

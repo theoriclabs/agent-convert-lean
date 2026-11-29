@@ -24,6 +24,7 @@ private def formatText : Format -> String
   | .hermes => "hermes"
   | .googleAiStudio => "google-ai-studio"
   | .openCode => "opencode"
+  | .antigravity => "antigravity"
   | .other name => name
 
 private def timeText : Time -> String

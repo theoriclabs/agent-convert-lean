@@ -1,0 +1,6 @@
+{"type":"CONVERSATION_HISTORY","source":"SYSTEM","status":"DONE","step_index":0,"created_at":"2026-01-02T03:04:05Z"}
+{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","step_index":1,"created_at":"2026-01-02T03:04:06Z","content":"<USER_REQUEST>\nUse the fixture image and report.\n</USER_REQUEST>","media":[{"mime_type":"image/png","uri":"file:///tmp/antigravity%20fixtures/upload.png"},{"mime_type":"application/pdf","uri":"file:///tmp/antigravity%20fixtures/report.pdf"}]}
+{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":2,"created_at":"2026-01-02T03:04:07Z","tool_calls":[{"name":"view_file","args":{"path":"result.jpg"}}]}
+{"type":"GENERIC","source":"MODEL","status":"DONE","step_index":3,"created_at":"2026-01-02T03:04:08Z","content":"Recorded fixture image.","media":[{"mime_type":"image/jpeg","uri":"/tmp/antigravity fixtures/result.jpg"}]}
+{"type":"FUTURE_METADATA","source":"SYSTEM","status":"DONE","step_index":4,"created_at":"2026-01-02T03:04:09Z","future_field":{"synthetic":true}}
+{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","step_index":5,"created_at":"2026-01-02T03:04:10Z","content":"The fixture provided two images and a report."}

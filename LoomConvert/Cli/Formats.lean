@@ -29,6 +29,7 @@ def formatByCliName? (fmt : String) : Option Format :=
   | "gais" | "google-ai-studio" => some .googleAiStudio
   | "cursor-ide"                => some .cursorIde
   | "opencode"                  => some .openCode
+  | "antigravity"               => some .antigravity
   | _                           => none
 
 /-- Single-file flat exporters write only the main thread. Sidechain/detached
@@ -63,7 +64,10 @@ def contradictoryErrorBlocker? (target : String) (t : Transcript) : Option Strin
           (extras.getObjVal? "codex_command_completions" >>= Lean.Json.getArr?).toOption).getD #[]
         for block in blocks do
           if let .toolResult call content signal := block then
-            if contradictoryErrorFlag (continuationErrorFlag target signal) content signal commands then
+            -- Antigravity has its own recorded status headers. Its command
+            -- stdout can contain a literal Codex-style header as ordinary text.
+            let evidence := if entry.origin.format == .antigravity then [] else content
+            if contradictoryErrorFlag (continuationErrorFlag target signal) evidence signal commands then
               let id := (callRefToolUseId t call).getD "<unresolved>"
               let evidence := match signal with
                 | .heuristic _ method => s!"heuristic '{method}' cannot assert a native error"
@@ -210,6 +214,7 @@ def importByFormat (fmt text : String) : Except String Transcript :=
   | "gais" | "google-ai-studio" => importGoogleAiStudio text
   | "cursor-ide"                => importCursorIde text  -- text = {composer,bubbles} JSON
   | "opencode"                  => importOpenCode text
+  | "antigravity"               => importAntigravity text
   | _ => .error s!"unknown source format: {fmt}"
 
 /-- Loom IR → target format text. `loom` is the versioned, thread-preserving
@@ -293,7 +298,8 @@ def detectFormat (text : String) : Except String String := do
       (if records.any (fun record =>
           jsonString? record "type" == some "session_meta") then ["codex"] else []) ++
       (if records.any looksLikeClaudeRecord then ["claude"] else []) ++
-      (if records.any looksLikeCursorAgentRecord then ["cursor-agent"] else [])
+      (if records.any looksLikeCursorAgentRecord then ["cursor-agent"] else []) ++
+      (if records.any looksLikeAntigravityRecord then ["antigravity"] else [])
     match labels with
     | [format] => .ok format
     | [] => .error "unrecognized transcript envelope"
@@ -326,6 +332,16 @@ example : detectsAs "cursor-ide"
 example : detectsAs "opencode"
     "{\"info\":{\"id\":\"ses_x\",\"version\":\"1.1.34\"},\"messages\":[]}" = true := by
   native_decide
+
+example : detectsAs "antigravity"
+    ("{\"type\":\"FUTURE_METADATA\",\"step_index\":0,\"source\":\"SYSTEM\"}\n" ++
+     "{\"type\":\"USER_INPUT\",\"step_index\":1,\"source\":\"USER_EXPLICIT\",\"content\":\"hi\"}\n") =
+    true := by native_decide
+
+example : detectionRejects
+    ("{\"type\":\"session_meta\",\"payload\":{}}\n" ++
+     "{\"type\":\"USER_INPUT\",\"step_index\":1,\"source\":\"USER_EXPLICIT\"}\n") =
+    true := by native_decide
 
 example : detectionRejects
     ("{\"type\":\"user\",\"uuid\":\"u\",\"sessionId\":\"S\",\"message\":{}}\n" ++

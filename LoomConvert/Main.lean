@@ -39,6 +39,9 @@ private def parseCli (args : List String) : Except String (CliOptions × List St
     match remaining with
     | [] => .ok (opts, positional.reverse)
     | "--ts-parity" :: rest => loop rest { opts with tsParity := true } positional
+    | "--active-context" :: rest => loop rest { opts with activeContext := true } positional
+    | "--prepare-source" :: value :: rest => loop rest { opts with prepareSource := some value } positional
+    | "--expect-source" :: value :: rest => loop rest { opts with expectedSource := some value } positional
     | "--with-subagents" :: rest => loop rest { opts with withSubagents := some true } positional
     | "--no-subagents" :: rest => loop rest { opts with withSubagents := some false } positional
     | "--json" :: rest => loop rest { opts with json := true } positional
@@ -442,10 +445,23 @@ def coreRevision : String := loomCoreRevision%
 def coreSourceRepository : String := "https://github.com/theoriclabs/agent-convert-lean"
 def coreSourcePath : String := "."
 def coreWireSchema : String := "loom.transcript.v0"
-def coreCapabilities : Array String := #["claude.semantic-tool-translation.v1"]
+def coreCapabilities : Array String :=
+  #["claude.semantic-tool-translation.v1", "conversion.prepare-source.v1"]
 
 private def coreCapabilitiesJson : Lean.Json :=
   Lean.Json.arr (coreCapabilities.map Lean.Json.str)
+
+private def coreIdentityJson : Lean.Json := Lean.Json.mkObj [
+  ("engine", Lean.Json.str "lean"),
+  ("engineVersion", Lean.Json.str coreVersion),
+  ("protocolVersion", Lean.Json.str coreProtocol),
+  ("coreRevision", Lean.Json.str coreRevision),
+  ("compilerVersion", Lean.Json.str Lean.versionString),
+  ("capabilities", coreCapabilitiesJson),
+  ("sourceRepository", Lean.Json.str coreSourceRepository),
+  ("sourcePath", Lean.Json.str coreSourcePath),
+  ("targetTriple", Lean.Json.str System.Platform.target),
+  ("wireSchemas", Lean.Json.arr #[Lean.Json.str coreWireSchema])]
 
 private def transcriptThinkingCount (t : Transcript) : Nat :=
   t.entries.toList.foldl (fun n e => n + match e.payload with
@@ -634,6 +650,7 @@ private def transcriptSummaryJson
     ("coreRevision", Lean.Json.str coreRevision),
     ("capabilities", coreCapabilitiesJson),
     ("targetTriple", Lean.Json.str System.Platform.target),
+    ("core", coreIdentityJson),
     ("from", Lean.Json.str fromFmt),
     ("to", Lean.Json.str toFmt), ("input", Lean.Json.str inp),
     ("output", Lean.Json.str outp), ("installed", Lean.Json.null),
@@ -766,40 +783,37 @@ def runDetect (inp : String) (json : Bool) : IO UInt32 := do
           pure 0
 
 def runVersion (json : Bool) : IO UInt32 := do
-  if json then IO.println (Lean.Json.mkObj [
-    ("engine", Lean.Json.str "lean"),
-    ("engineVersion", Lean.Json.str coreVersion),
-    ("protocolVersion", Lean.Json.str coreProtocol),
-    ("coreRevision", Lean.Json.str coreRevision),
-    ("compilerVersion", Lean.Json.str Lean.versionString),
-    ("capabilities", coreCapabilitiesJson),
-    ("sourceRepository", Lean.Json.str coreSourceRepository),
-    ("sourcePath", Lean.Json.str coreSourcePath),
-    ("targetTriple", Lean.Json.str System.Platform.target),
-    ("wireSchemas", Lean.Json.arr #[Lean.Json.str coreWireSchema])]).compress
+  if json then IO.println coreIdentityJson.compress
   else IO.println s!"agent-convert core {coreVersion} ({coreRevision})"
   pure 0
 
 /-- Read-only import shared by `inspect` and `text`: sidecar sub-agents are
 stitched when requested, and cursor-agent is always read through its
 path-aware importer. -/
-private def importForRead (fromFmt inp : String) (withSubagents : Bool) :
+private def importForRead (fromFmt inp : String) (withSubagents : Bool)
+    (importText : String → Except String Transcript := importByFormat fromFmt)
+    (contents : Option String := none) :
     IO (Except String Transcript) := do
+  let readMain := fun () => match contents with
+    | some text => pure (.ok text)
+    | none => readInputText inp
   try
     if withSubagents then
       match fromFmt with
-      | "claude"       => importClaudeSessionWithSubagents inp
-      | "cursor-agent" => importCursorAgentSessionWithSubagents inp
+      | "claude"       => importClaudeSessionWithSubagents inp contents
+      | "cursor-agent" => importCursorAgentSessionWithSubagents inp contents
       | _ => do
-          match ← readInputText inp with
-          | .ok text => pure (importByFormat fromFmt text)
+          match ← readMain () with
+          | .ok text => pure (importText text)
           | .error error => pure (.error error)
     else do
       if fromFmt == "cursor-agent" then
-        importCursorTranscriptFile inp
+        match contents with
+        | some text => importCursorTranscriptAtPath inp text
+        | none => importCursorTranscriptFile inp
       else
-        match ← readInputText inp with
-        | .ok text => pure (importByFormat fromFmt text)
+        match ← readMain () with
+        | .ok text => pure (importText text)
         | .error error => pure (.error error)
   catch error =>
     pure (.error s!"cannot read '{inp}': {error}")
@@ -849,8 +863,8 @@ def codexImportMode (toFmt : String) (tsParity : Bool) : CodexImportMode :=
   else if toFmt == "loom" then .full
   else .active
 
-/-- Source text → Loom IR for `convert`, applying `codexImportMode` for Codex
-sources and the plain format importer for everything else. -/
+/-- Source text → Loom IR for `convert`. Antigravity and Codex continuation
+targets use the active window. A normal Loom archive retains the full stream. -/
 def importSourceText (fromFmt toFmt : String) (opts : CliOptions) (text : String) :
     Except String Transcript :=
   if fromFmt == "codex" then
@@ -858,7 +872,14 @@ def importSourceText (fromFmt toFmt : String) (opts : CliOptions) (text : String
     | .tsParity => importCodexCliTsParity text  -- transform 4 (compaction-latest)
     | .active => importCodexCliActive text
     | .full => importCodexCli text
+  else if fromFmt == "antigravity" && (toFmt != "loom" || opts.activeContext) then
+    importAntigravityActive text
   else importByFormat fromFmt text
+
+private def importForConversionDefaults (fromFmt toFmt inp : String) (opts : CliOptions) :
+    IO (Except String Transcript) :=
+  importForRead fromFmt inp false (if fromFmt == "antigravity" then
+    importSourceText fromFmt toFmt opts else importByFormat fromFmt)
 
 /-- PIN: continuation targets use the active Codex context regardless of the
 subagent policy; only the `loom` archive imports the full stream. -/
@@ -877,10 +898,35 @@ def preCompactionHistoryBlocker? (toFmt : String) (t : Transcript) : Option Stri
   match t.origin.extras with
   | some extras =>
       let events := (extras.getObjVal? "compaction_events" >>= Lean.Json.getNat?).toOption.getD 0
-      if events > 0 && !transcriptUsesActiveContext t then
+      if events > 0 && !transcriptUsesActiveContext t && t.origin.format == .antigravity then
+        some s!"source was compacted {events} time(s); convert directly from the Antigravity JSONL for active context or prepare a Loom archive with --active-context"
+      else if events > 0 && !transcriptUsesActiveContext t then
         some s!"source was compacted {events} time(s) but this transcript carries its complete pre-compaction history; a '{toFmt}' session built from it cannot be opened (Claude Code answers 'Prompt is too long'). Convert from the Codex rollout so Loom resumes the active context, or target 'loom' for an archive."
       else none
   | none => none
+
+private def antigravityImportModesPinned : Bool :=
+  let source := include_str "../testdata/antigravity/checkpoint-active.jsonl"
+  match importSourceText "antigravity" "loom" {} source with
+  | .error _ => false
+  | .ok full =>
+      (violations full).isEmpty && full.entries.size == 7 &&
+      (preCompactionHistoryBlocker? "codex" full).isSome &&
+      (["codex", "claude", "pi", "cursor-agent", "opencode", "loom"].all fun target =>
+        let options : CliOptions := { activeContext := target == "loom" }
+        match importSourceText "antigravity" target options source with
+        | .error _ => false
+        | .ok active =>
+            (violations active).isEmpty && active.entries.size == 5 &&
+            transcriptUsesActiveContext active &&
+            (preCompactionHistoryBlocker? target active).isNone &&
+            (match active.entries[0]?.map (·.payload), active.entries[3]?.map (·.payload) with
+            | some (Payload.compaction summary .unknownPrefix (some 1200)),
+              some (Payload.envMsg [.toolResult (.resolved 2 0) [.text "active fixture result"] _]) =>
+                summary.startsWith "# Resuming from a compaction"
+            | _, _ => false))
+
+example : antigravityImportModesPinned = true := by native_decide
 
 /-- Only an actual native user text turn supplies a continuation request. Tool
 results, archived carriers, and empty or whitespace-only text do not qualify. -/
@@ -894,22 +940,32 @@ def dialogueUserTurn (entry : Entry) : Bool :=
       | _ => false)
   | _ => false
 
-/-- Independent of the importer and its checkpoint policy: an exported active
-window must include a real user request unless the caller explicitly opts out. -/
+private def hasAntigravityActiveSummary (t : Transcript) : Bool :=
+  t.origin.format == .antigravity && transcriptUsesActiveContext t &&
+    (t.entries[0]?).any (fun entry =>
+      entry.origin.format == .antigravity && entry.disposition == .native &&
+        match entry.payload with
+        | .compaction summary .unknownPrefix _ => !summary.trimAscii.isEmpty
+        | _ => false)
+
+/-- A continuation needs a real user request or the recorded Antigravity
+checkpoint that now supplies the active context. -/
 def continuationContextBlocker? (toFmt : String) (t : Transcript) : Option String :=
-  if toFmt == "loom" || t.entries.any dialogueUserTurn then none else
-  let source := formatToWireString t.origin.format
-  let version := t.env.harnessVersion.getD "unknown version"
-  let retained := (t.origin.extras >>= fun extras =>
-    (extras.getObjVal? "retained_contexts" >>= Lean.Json.getArr?).toOption).getD #[]
-  let fields := retained.toList.flatMap (fun context => match context with
-    | .obj values => values.toList.map (·.1)
-    | _ => []) |>.eraseDups
-  let unknown := (t.origin.extras >>= fun extras =>
-    (extras.getObjVal? "unconsumed_checkpoint_content" >>= Lean.Json.getArr?).toOption).getD #[]
-  let unknownKeys := unknown.toList.filterMap (fun finding =>
-    (finding.getObjVal? "key" >>= Lean.Json.getStr?).toOption) |>.eraseDups
-  some s!"'{toFmt}' session would contain no user message; the resumed model has no request to continue. Source: {source} {version}; checkpoints: {transcriptCompactionEventCount t}; retained-context fields: {fields}; unconsumed checkpoint content: {unknownKeys}. Use --allow-empty-dialogue for a deliberate tool-only archive."
+  if toFmt == "loom" || t.entries.any dialogueUserTurn || hasAntigravityActiveSummary t then
+    none
+  else
+    let source := formatToWireString t.origin.format
+    let version := t.env.harnessVersion.getD "unknown version"
+    let retained := (t.origin.extras >>= fun extras =>
+      (extras.getObjVal? "retained_contexts" >>= Lean.Json.getArr?).toOption).getD #[]
+    let fields := retained.toList.flatMap (fun context => match context with
+      | .obj values => values.toList.map (·.1)
+      | _ => []) |>.eraseDups
+    let unknown := (t.origin.extras >>= fun extras =>
+      (extras.getObjVal? "unconsumed_checkpoint_content" >>= Lean.Json.getArr?).toOption).getD #[]
+    let unknownKeys := unknown.toList.filterMap (fun finding =>
+      (finding.getObjVal? "key" >>= Lean.Json.getStr?).toOption) |>.eraseDups
+    some s!"'{toFmt}' session would contain no user message; the resumed model has no request to continue. Source: {source} {version}; checkpoints: {transcriptCompactionEventCount t}; retained-context fields: {fields}; unconsumed checkpoint content: {unknownKeys}. Use --allow-empty-dialogue for a deliberate tool-only archive."
 
 private def continuationContextGuardPinned : Bool := Id.run do
   let user : Entry := {
@@ -928,6 +984,23 @@ private def continuationContextGuardPinned : Bool := Id.run do
     (continuationContextBlocker? "loom" empty).isNone
 
 example : continuationContextGuardPinned = true := by native_decide
+
+private def antigravitySummaryContextPinned : Bool :=
+  let source := "{\"type\":\"CHECKPOINT\",\"source\":\"SYSTEM\",\"status\":\"DONE\"," ++
+    "\"step_index\":3,\"content\":\"Recorded context and last user request\"}\n"
+  match importAntigravityActive source with
+  | .ok t => match t.entries[0]? with
+    | some summary =>
+        let inert := { t with entries := #[{ summary with disposition := .historicalUnverified }] }
+        let empty := { t with entries := #[{ summary with payload := .compaction " " .unknownPrefix none }] }
+        ["codex", "claude"].all fun target =>
+          (continuationContextBlocker? target t).isNone &&
+          (continuationContextBlocker? target inert).isSome &&
+          (continuationContextBlocker? target empty).isSome
+    | none => false
+  | .error _ => false
+
+example : antigravitySummaryContextPinned = true := by native_decide
 
 private def transcriptMentions (t : Transcript) (needle : String) : Bool :=
   t.entries.any (fun e => match e.payload with
@@ -966,42 +1039,18 @@ def codexCompactedRolloutConvertsActive : Bool :=
 
 example : codexCompactedRolloutConvertsActive = true := by native_decide
 
-/-- Import the source (optionally stitching sidecar sub-agents), optionally apply
-the codex TS-parity renderer, well-formedness-check, then export.
-Subagent sidecars default on for `loom` / Claude / Cursor Agent targets (and
-for inspect); use `--no-subagents` to force main-branch only, or
-`--with-subagents` to force sidecar stitch even when the target is flat
-(flat exporters still refuse non-main threads). `--ts-parity` currently
-affects codex only (the `codexTsParity` D15 renderer); for other formats it
-is a no-op at the IR level — their TS-parity is an additive-block drop
-handled inside `loom-diff --ts-parity`. -/
-def runConvert (fromFmt toFmt inp : String) (outp : Option String)
-    (opts : CliOptions) : IO UInt32 := do
-  if let some error := targetCliConfigurationError? toFmt opts then
-    IO.eprintln s!"invocation error: {error}"
-    return 1
-  let withSubagents := resolveWithSubagents (some toFmt) opts.withSubagents
-  let imported ← try
-    if withSubagents then
-      match fromFmt with
-      | "claude"       => importClaudeSessionWithSubagents inp
-      | "cursor-agent" => importCursorAgentSessionWithSubagents inp
-      | _ => do
-          match ← readInputText inp with
-          | .ok text => pure (importSourceText fromFmt toFmt opts text)
-          | .error error => pure (.error error)
-    else do
-      if fromFmt == "cursor-agent" then
-        importCursorTranscriptFile inp
-      else
-        match ← readInputText inp with
-        | .error error => pure (.error error)
-        | .ok text => pure (importSourceText fromFmt toFmt opts text)
-  catch error =>
-    pure (.error s!"cannot read '{inp}': {error}")
-  match imported with
-  | .error e => IO.eprintln s!"import error: {e}"; pure 2
-  | .ok t0 =>
+private def conversionInvocationError? (fromFmt toFmt : String)
+    (opts : CliOptions) : Option String :=
+  if opts.activeContext && (fromFmt != "antigravity" || toFmt != "loom") then
+    some "--active-context is for preparing an Antigravity Loom archive"
+  else targetCliConfigurationError? toFmt opts
+
+private def renderConvert (fromFmt toFmt inp : String) (outp : Option String)
+    (opts : CliOptions) (t0 : Transcript) : IO UInt32 := do
+    if let some error := conversionInvocationError? fromFmt toFmt opts then
+      IO.eprintln s!"invocation error: {error}"
+      return 1
+    let withSubagents := resolveWithSubagents (some toFmt) opts.withSubagents
     for note in t0.importNotes do
       if note.kind == .other "cursorIdeTranscriptRecoveryUnavailable" ||
           note.kind == .other "codex-unconsumed-checkpoint-content" ||
@@ -1079,6 +1128,28 @@ def runConvert (fromFmt toFmt inp : String) (outp : Option String)
             else do
               reportExportObligations toFmt t
               emit out outp t.entries.size
+
+/-- Import the source (optionally stitching sidecar sub-agents), optionally apply
+the codex TS-parity renderer, well-formedness-check, then export.
+Subagent sidecars default on for `loom` / Claude / Cursor Agent targets (and
+for inspect); use `--no-subagents` to force main-branch only, or
+`--with-subagents` to force sidecar stitch even when the target is flat
+(flat exporters still refuse non-main threads). `--ts-parity` currently
+affects codex only (the `codexTsParity` D15 renderer); for other formats it
+is a no-op at the IR level — their TS-parity is an additive-block drop
+handled inside `loom-diff --ts-parity`. -/
+def runConvert (fromFmt toFmt inp : String) (outp : Option String)
+    (opts : CliOptions) : IO UInt32 := do
+  if opts.prepareSource.isSome then
+    IO.eprintln "invocation error: --prepare-source requires smart source detection"
+    return 1
+  if let some error := conversionInvocationError? fromFmt toFmt opts then
+    IO.eprintln s!"invocation error: {error}"
+    return 1
+  let withSubagents := resolveWithSubagents (some toFmt) opts.withSubagents
+  match ← importForRead fromFmt inp withSubagents (importSourceText fromFmt toFmt opts) with
+  | .error e => IO.eprintln s!"import error: {e}"; pure 2
+  | .ok t => renderConvert fromFmt toFmt inp outp opts t
 
 private def runCursorIde (db composerId toFmt : String) (outp : Option String)
     (opts : CliOptions) : IO UInt32 := do
@@ -1280,14 +1351,14 @@ reading the bytes, never from which directory the file sat in — the store layo
 is a hint for FINDING the file, and a hint is not evidence about what is inside
 it. -/
 private def resolveSessionInput (arg : String) (destinationStore : String) :
-    IO (Except String (String × String)) := do
+    IO (Except String (String × String × String)) := do
   let readDetect := fun (path : String) => do
     match ← readInputText path with
     | .error error => pure (.error s!"cannot read {path}: {error}")
     | .ok text =>
         match detectFormat text with
         | .error error => pure (.error s!"cannot detect source format of {path}: {error}")
-        | .ok format => pure (.ok (format, path))
+        | .ok format => pure (.ok (format, path, text))
   if ← (System.FilePath.mk arg).pathExists then
     return ← readDetect arg
   let some home ← IO.getEnv "HOME"
@@ -1317,13 +1388,8 @@ private def resolveSessionInput (arg : String) (destinationStore : String) :
         "pass an explicit <from> <input> instead:\n  " ++
         String.intercalate "\n  " (several.map (·.toString)))
 
-/-- Convert a session and install it where Claude Code will find it, deriving
-every target field from the source instead of asking the caller to restate
-facts the transcript already contains. -/
-def runInstallClaude (fromFmt inp : String) (opts : CliOptions) : IO UInt32 := do
-  let source ← match ← importForRead fromFmt inp false with
-    | .ok transcript => pure transcript
-    | .error error => IO.eprintln s!"import error: {error}"; return 2
+private def installClaudeFrom (source : Transcript) (opts : CliOptions)
+    (render : String → CliOptions → IO UInt32) : IO UInt32 := do
   let some cwd := opts.cwd.orElse (fun _ => source.env.cwd)
     | IO.eprintln "invocation error: source records no cwd; pass --target-cwd"; return 1
   let some sessionId := opts.sessionId.orElse (fun _ => source.env.sessionId)
@@ -1347,7 +1413,7 @@ def runInstallClaude (fromFmt inp : String) (opts : CliOptions) : IO UInt32 := d
   let convertOpts := { opts with
     cwd := some cwd, sessionId := some sessionId, targetTimestamp := some stamp,
     harnessVersion := some (opts.harnessVersion.getD claudeTargetValidationBuild) }
-  let status ← runConvert fromFmt "claude" inp (some dest.toString) convertOpts
+  let status ← render dest.toString convertOpts
   if status != 0 then return status
   -- Index refresh is a separate, non-fatal step: the transcript is already
   -- published and resumable by id even if the picker entry cannot be written.
@@ -1373,6 +1439,15 @@ def runInstallClaude (fromFmt inp : String) (opts : CliOptions) : IO UInt32 := d
         IO.eprintln s!"warning: transcript installed but session index not updated: {error}"
   IO.println s!"\nresume with:\n  cd {cwd} && claude --resume {sessionId}"
   pure 0
+
+/-- Convert a session and install it where Claude Code will find it, deriving
+every target field from the source. -/
+def runInstallClaude (fromFmt inp : String) (opts : CliOptions) : IO UInt32 := do
+  let source ← match ← importForConversionDefaults fromFmt "claude" inp opts with
+    | .ok transcript => pure transcript
+    | .error error => IO.eprintln s!"import error: {error}"; return 2
+  installClaudeFrom source opts (fun path convertOpts =>
+    runConvert fromFmt "claude" inp (some path) convertOpts)
 
 /-! ### One-command conversion
 
@@ -1478,7 +1553,7 @@ private def smartTarget (target : String) : Bool :=
 
 private def explicitSourceName (source : String) : Bool :=
   ["loom", "pi", "claude", "codex", "cursor-agent", "hermes", "gais",
-    "google-ai-studio", "cursor-ide", "opencode"].contains source
+    "google-ai-studio", "cursor-ide", "opencode", "antigravity"].contains source
 
 /-- `loom convert <session-id|input> <target> [output]`.
 
@@ -1492,20 +1567,41 @@ def runSmartConvert (ref toFmt : String) (outp : Option String)
     IO.eprintln s!"invocation error: unsupported target '{toFmt}'"
     return 1
   let destinationStore := if toFmt == "claude" && outp.isNone then "claude" else ""
-  let (fromFmt, inp) ← match ← resolveSessionInput ref destinationStore with
+  let (fromFmt, inp, text) ← match ← resolveSessionInput ref destinationStore with
     | .error error => IO.eprintln s!"invocation error: {error}"; return 1
     | .ok resolved => pure resolved
+  if let some expected := opts.expectedSource then
+    if expected != fromFmt then
+      IO.eprintln s!"invocation error: expected source format '{expected}', detected '{fromFmt}'"
+      return 1
   let resolution := s!"resolved {ref} -> {fromFmt}: {inp}"
   -- Keep stdout machine-clean when it is the conversion artifact.
   if outp.isNone && toFmt != "claude" then IO.eprintln resolution
   else IO.println resolution
-  if toFmt == "claude" && outp.isNone then
-    runInstallClaude fromFmt inp opts
-  else
-    let source ← match ← importForRead fromFmt inp false with
-      | .error error => IO.eprintln s!"import error: {error}"; return 2
-      | .ok transcript => pure transcript
-    runConvert fromFmt toFmt inp outp (smartTargetOptions toFmt source opts)
+  -- The host must inline Antigravity attachments or adapt foreign Codex
+  -- content before final rendering. Prepare just that source IR, keeping
+  -- Codex-to-Codex on the native active-context path.
+  let archive := opts.prepareSource.filter (fun _ =>
+    fromFmt == "antigravity" || (toFmt == "codex" && fromFmt != "codex"))
+  let withSubagents := resolveWithSubagents (some toFmt) opts.withSubagents
+  let sourceTarget := if archive.isSome then "loom" else toFmt
+  let sourceOpts := if archive.isSome then
+      { opts with activeContext := fromFmt == "antigravity" && toFmt != "loom" }
+    else opts
+  let source ← match ← importForRead fromFmt inp withSubagents
+      (importSourceText fromFmt sourceTarget sourceOpts) (some text) with
+    | .error error => IO.eprintln s!"import error: {error}"; return 2
+    | .ok transcript => pure transcript
+  match archive with
+  | some path =>
+      -- Target launch settings take effect only on the final render.
+      renderConvert fromFmt "loom" inp (some path)
+        { json := opts.json, activeContext := sourceOpts.activeContext } source
+  | none =>
+      if toFmt == "claude" && outp.isNone then
+        installClaudeFrom source opts (fun path convertOpts =>
+          renderConvert fromFmt toFmt inp (some path) convertOpts source)
+      else renderConvert fromFmt toFmt inp outp (smartTargetOptions toFmt source opts) source
 
 /-- `loom text <session-id|input>...` — the search projection (`Loom.Text`).
 
@@ -1529,8 +1625,8 @@ def runText (refs : List String) (withSubagents : Bool) : IO UInt32 := do
     | .error error =>
         IO.println (errorRow error)
         failures := failures + 1
-    | .ok (fromFmt, path) =>
-        match ← importForRead fromFmt path withSubagents with
+    | .ok (fromFmt, path, text) =>
+        match ← importForRead fromFmt path withSubagents (contents := some text) with
         | .error error =>
             IO.println (errorRow error)
             failures := failures + 1
@@ -1688,6 +1784,8 @@ def usage : String :=
   "  --target-session-id <id>  --target-timestamp <iso>\n" ++
   "  --with-subagents | --no-subagents  --json\n"
   ++ "  --allow-empty-dialogue  permit deliberate tool-only continuation archives\n"
+  ++ "  --active-context  prepare an Antigravity Loom archive from its latest checkpoint\n"
+  ++ "  --prepare-source <path>  prepare a Loom archive when host-side adaptation is needed\n"
 
 def main (args : List String) : IO UInt32 := do
   let (opts, pos) ← match parseCli args with
@@ -1720,7 +1818,7 @@ def main (args : List String) : IO UInt32 := do
   | ["install-claude", ref] =>
       match ← resolveSessionInput ref "claude" with
       | .error error => IO.eprintln s!"invocation error: {error}"; pure 1
-      | .ok (format, path) =>
+      | .ok (format, path, _) =>
           IO.println s!"resolved {ref} -> {format}: {path}"
           runInstallClaude format path opts
   | ["cursor-ide", db, cid, to] => runCursorIde db cid to none opts

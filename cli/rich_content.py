@@ -1,16 +1,40 @@
 """Checked projections for native Codex images and authenticated Claude peer context."""
+import base64
 import copy
 import json
 import uuid
 
 
 def image_item(block):
-    mime = block.get('mimeType', '')
+    mime = block.get('mimeType', '').lower()
     locator = block.get('data', '')
-    if not (mime == 'image' or mime.startswith('image/')):
+    signatures = {'image/png': (b'\x89PNG\r\n\x1a\n',), 'image/jpeg': (b'\xff\xd8\xff',),
+                  'image/gif': (b'GIF87a', b'GIF89a'), 'image/webp': (b'RIFF',)}
+    if mime != 'image' and mime not in signatures:
         raise ValueError(f'Codex cannot project recorded media type {mime!r}')
-    if not locator.startswith(('data:image/', 'https://', 'http://')):
-        raise ValueError('Recorded image has no portable bytes or URL; recover it before conversion')
+    metadata, comma, encoded = locator.partition(',')
+    if comma:
+        header, *parameters = metadata.lower().split(';')
+        if not header.startswith('data:') or 'base64' not in parameters:
+            raise ValueError('Recorded image has no inline base64 data')
+        data_mime = header.removeprefix('data:')
+        if data_mime not in signatures or mime not in ('image', data_mime):
+            raise ValueError('Recorded image has a mismatched or unsupported data URI MIME type')
+    elif mime in signatures:
+        # Pi and some Loom archives store raw base64 separate from the MIME.
+        data_mime = mime
+        encoded = locator
+        locator = f'data:{mime};base64,{encoded}'
+    else:
+        raise ValueError('Recorded image has no inline base64 data')
+    try:
+        if len(encoded) % 4 or len(encoded) - len(encoded.rstrip('=')) > 2:
+            raise ValueError('Invalid base64 length or padding')
+        data = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise ValueError('Recorded image has no inline base64 data') from error
+    if not data.startswith(signatures[data_mime]) or (data_mime == 'image/webp' and data[8:12] != b'WEBP'):
+        raise ValueError('Recorded image data disagrees with its MIME type')
     return {'type': 'input_image', 'image_url': locator}
 
 
@@ -26,6 +50,8 @@ def project(transcript):
     prepared = copy.deepcopy(transcript)
     ledger = []
     for entry_index, entry in enumerate(prepared['entries']):
+        if entry.get('disposition', 'native') != 'native':
+            continue
         payload = entry['payload']
         if payload['type'] == 'otherMsg':
             raw = entry['origin'].get('extras', {}).get('claudeRawEnvelope', {})
@@ -103,3 +129,25 @@ def attach(rows, ledger):
             payload[field] = projected
     if seen != set(records):
         raise ValueError('Some source images or peer context did not reach native Codex history')
+
+
+def refresh_display_twins(rows, markers):
+    """Replace temporary marker text in the display twin of each projected message."""
+    if not markers:
+        return rows
+    output = []
+    for index, row in enumerate(rows):
+        payload = row.get('payload', {})
+        if row.get('type') == 'event_msg' and payload.get('type') in ('user_message', 'agent_message'):
+            message = payload.get('message', '')
+            if any(marker in message for marker in markers):
+                previous = rows[index - 1]['payload'] if index else {}
+                role = 'user' if payload['type'] == 'user_message' else 'assistant'
+                if previous.get('type') != 'message' or previous.get('role') != role:
+                    raise ValueError('Projected Codex display event has no matching semantic message')
+                text = ''.join(item.get('text', '') for item in previous['content'])
+                if not text:
+                    continue
+                payload['message'] = text
+        output.append(row)
+    return output

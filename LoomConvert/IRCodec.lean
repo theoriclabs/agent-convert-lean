@@ -23,6 +23,7 @@ def formatToWireString : Format → String
   | .hermes => "hermes"
   | .googleAiStudio => "google-ai-studio"
   | .openCode => "opencode"
+  | .antigravity => "antigravity"
   | .other name => name
 
 def formatFromWireString : String → Format
@@ -34,6 +35,7 @@ def formatFromWireString : String → Format
   | "hermes" => .hermes
   | "google-ai-studio" => .googleAiStudio
   | "opencode" => .openCode
+  | "antigravity" => .antigravity
   | name => .other name
 
 /-- A legacy bare label is ambiguous only when an open `.other` value reuses a

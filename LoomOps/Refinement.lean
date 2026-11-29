@@ -51,6 +51,10 @@ present in the source but linearized on import). -/
 def wfGais (t : Transcript) : Bool :=
   (! hasBranches t) && (! hasCompaction t) && (! hasSidechains t)
 
+/-- Antigravity: a linear sequence that may contain compaction checkpoints. -/
+def wfAntigravity (t : Transcript) : Bool :=
+  (! hasBranches t) && (! hasSidechains t)
+
 /-- pi: the most permissive of the on-disk formats — branching, compaction,
 native time all allowed; only sidechains are absent (pi's one gap). -/
 def wfPi (t : Transcript) : Bool :=
@@ -65,6 +69,7 @@ def wfFormat : Format → Transcript → Bool
   | .codexCli       => wfCodex
   | .hermes         => wfHermes
   | .googleAiStudio => wfGais
+  | .antigravity    => wfAntigravity
   | .pi             => wfPi
   | .claudeCode     => wfClaude
   | _               => fun _ => true
@@ -88,6 +93,8 @@ def latticeEdges : List RefinementEdge := [
     note := "hermes (linear, no compaction) ⊑ pi" },
   { strict := .googleAiStudio, loose := .pi,
     note := "gais (linearized) ⊑ pi" },
+  { strict := .antigravity, loose := .pi,
+    note := "antigravity (linear, compaction) ⊑ pi" },
   { strict := .pi, loose := .claudeCode,
     note := "pi (no sidechains) ⊑ claude (sidechains too) — claude is the top" }
 ]
@@ -119,7 +126,7 @@ def predicateDiff (tgt : Format) (t : Transcript) : List String := Id.run do
   let mut out : Array String := #[]
   -- decompose which constraint of wf_tgt fails on t:
   if hasBranches t && (tgt == Format.cursorAgent || tgt == Format.codexCli
-      || tgt == Format.hermes || tgt == Format.googleAiStudio) then
+      || tgt == Format.hermes || tgt == Format.googleAiStudio || tgt == Format.antigravity) then
     out := out.push "linearizeBranches (wf_tgt forbids branching)"
   if hasCompaction t && (tgt == Format.cursorAgent || tgt == Format.hermes
       || tgt == Format.googleAiStudio) then

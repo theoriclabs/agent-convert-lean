@@ -4,6 +4,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -14,6 +15,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parent.parent
+FIXTURES = ROOT / 'testdata/antigravity'
 sys.path.insert(0, str(ROOT / 'cli'))
 import agent_convert
 import antigravity
@@ -83,6 +85,10 @@ class AntigravityTest(unittest.TestCase):
             status = agent_convert.main(list(args))
         self.assertEqual(status, expect, errors.getvalue())
         return output.getvalue(), errors.getvalue()
+
+    def convert(self, *args, expect=0):
+        core = os.environ.get('LOOM_BIN', str(ROOT / '.lake/build/bin/loom'))
+        return self.invoke('--core', core, 'convert', *args, '--json', expect=expect)
 
     def test_catalog_search_and_desktop_handoff(self):
         result, _ = self.invoke('antigravity', 'list', '--json', '--cwd', str(self.workspace))
@@ -173,6 +179,192 @@ class AntigravityTest(unittest.TestCase):
         self.descriptor(self.desktop, CHILD, DESKTOP, 'Stale descriptor')
         _, error = self.invoke('antigravity', 'resume', CHILD, '--surface', 'desktop', expect=1)
         self.assertIn('parent cycle', error)
+
+    def test_conversion_uses_catalog_and_keeps_native_claude_history(self):
+        self.log.write_bytes((FIXTURES / 'basic-tools.jsonl').read_bytes())
+        projects = self.root / 'claude-projects'
+        projects.mkdir()
+        with patch.dict(os.environ, {'CLAUDE_PROJECTS': str(projects)}):
+            with patch.object(agent_convert, 'search', return_value=[]):
+                result, _ = self.convert('Desktop project', 'claude')
+        receipt = json.loads(result)
+        self.assertEqual(receipt['sourceFormat'], 'antigravity')
+        self.assertEqual(receipt['sourceSessionId'], DESKTOP)
+        self.assertEqual(receipt['sourceSurface'], 'desktop')
+        self.assertEqual(receipt['sourceTitle'], 'Desktop project')
+        summary = receipt['conversion']
+        self.assertEqual(Path(summary['targetCwd']).resolve(), self.workspace)
+        output = Path(summary['output'])
+        self.assertTrue(output.resolve().is_relative_to(projects))
+        self.assertIn("alice", receipt['resumeCommand'])
+        rows = [json.loads(line) for line in output.read_text().splitlines()]
+        blocks = [block for row in rows for block in row.get('message', {}).get('content', [])
+                  if isinstance(block, dict)]
+        calls = [block for block in blocks if block['type'] == 'tool_use']
+        results = [block for block in blocks if block['type'] == 'tool_result']
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([call['id'] for call in calls], [result['tool_use_id'] for result in results])
+        self.assertEqual([bool(result.get('is_error')) for result in results], [False, True, False])
+        self.assertIn('recorded command output', json.dumps(results[1]['content']))
+        self.assertFalse(any('Synthetic metadata' in str(block.get('text', '')) for block in blocks))
+        self.assertEqual(self.log.read_bytes(), (FIXTURES / 'basic-tools.jsonl').read_bytes())
+
+    def test_convert_distinguishes_surfaces_and_absent_logs(self):
+        output = self.root / 'archive.loom.json'
+        _, error = self.convert(CLI, 'loom', str(output), expect=1)
+        self.assertIn('transcript', error.lower())
+        (self.cli / 'conversations' / f'{DESKTOP}.db').touch()
+        _, error = self.convert(DESKTOP, 'loom', str(output), expect=1)
+        self.assertIn('--surface', error)
+        result, _ = self.convert(DESKTOP, 'loom', str(output), '--surface', 'desktop')
+        self.assertEqual(json.loads(result)['sourceFormat'], 'antigravity')
+        self.assertEqual(json.loads(result)['source'], str(self.log))
+
+    def test_codex_catalog_title_and_query_ambiguity(self):
+        self.log.write_bytes((FIXTURES / 'interleaved-system.jsonl').read_bytes())
+        codex_home = self.root / 'codex'
+        alternative = self.root / 'another.jsonl'
+        alternative.touch()
+        with patch.object(agent_convert, 'search', return_value=[{'file': str(alternative)}]):
+            _, error = self.convert('Desktop project', 'codex', '--validation', 'artifact',
+                                    '--codex-home', str(codex_home), expect=1)
+            self.assertIn('Multiple sessions match', error)
+        with patch.object(agent_convert.codex_native, 'name_session') as name_session:
+            result, _ = self.convert('Desktop project', 'codex', '--surface', 'desktop',
+                                     '--validation', 'artifact', '--codex-home', str(codex_home))
+        receipt = json.loads(result)
+        self.assertEqual(receipt['registeredName'], 'Desktop project')
+        self.assertEqual(receipt['sourceSessionId'], DESKTOP)
+        self.assertEqual(name_session.call_args.args[3], 'Desktop project')
+        output = Path(receipt['outputs'][0])
+        rows = [json.loads(line) for line in output.read_text().splitlines()]
+        header = rows[0]
+        self.assertEqual(Path(header['payload']['cwd']).resolve(), self.workspace)
+        calls, results = agent_convert.codex_native.history(rows)
+        self.assertEqual([json.loads(call['arguments'])['path'] for call in calls], ['first.txt', 'second.txt'])
+        self.assertEqual([result['output'] for result in results], ['first result', 'second result'])
+        dialogue = [row['payload']['content'] for row in rows if row.get('payload', {}).get('type') == 'message']
+        self.assertNotIn('Synthetic system', json.dumps(dialogue))
+
+    def test_snapshot_omits_unfinished_batch_and_partial_append(self):
+        self.log.write_bytes((FIXTURES / 'running-turn.jsonl').read_bytes())
+        output = self.root / 'snapshot-claude.jsonl'
+        _, error = self.convert(DESKTOP, 'claude', str(output), expect=1)
+        self.assertIn('snapshot', error.lower())
+        self.assertFalse(output.exists())
+        result, _ = self.convert(DESKTOP, 'claude', str(output), '--snapshot')
+        receipt = json.loads(result)
+        self.assertEqual(receipt['snapshot']['omittedRecords'], 3)
+        self.assertTrue(receipt['snapshot']['partialRecordOmitted'])
+        self.assertIn('read_file', receipt['snapshot']['runningToolCalls'])
+        converted = output.read_text()
+        self.assertIn('stable fixture result', converted)
+        self.assertIn('Read two more fixture files', converted)
+        self.assertNotIn('one result in the unfinished batch', converted)
+        self.assertEqual(self.log.read_bytes(), (FIXTURES / 'running-turn.jsonl').read_bytes())
+
+    def test_snapshot_retains_returned_background_task_handle(self):
+        records = [
+            {'type': 'USER_INPUT', 'status': 'DONE'},
+            {'type': 'PLANNER_RESPONSE', 'status': 'DONE', 'tool_calls': [{'name': 'run_command'}]},
+            {'type': 'GENERIC', 'source': 'MODEL', 'status': 'RUNNING',
+             'content': 'Created At: 2026-01-01T00:00:00Z\n'
+                        'Tool is running as a background task with task id: fixture/1'},
+        ]
+        self.assertEqual(antigravity.pending_tail(records), (3, []))
+        records[-1]['content'] = 'Created At: 2026-01-01T00:00:00Z\nStill waiting for a response'
+        self.assertEqual(antigravity.pending_tail(records), (1, ['run_command']))
+
+    def test_inert_media_failures_remain_in_provenance(self):
+        records = [json.loads(line) for line in (FIXTURES / 'interleaved-system.jsonl').read_text().splitlines()]
+        jpeg = self.workspace / 'fixture.jpg'
+        jpeg.write_bytes(b'\xff\xd8\xffsynthetic JPEG signature')
+        missing = self.workspace / 'removed.png'
+        records[0]['media'] = [{'mime_type': 'IMAGE/JPG', 'uri': jpeg.as_uri()}]
+        records[2]['media'] = [
+            {'mime_type': 'image/png', 'uri': missing.as_uri()},
+            {'mime_type': 'image/png', 'uri': jpeg.as_uri()},
+        ]
+        self.log.write_text(''.join(json.dumps(row) + '\n' for row in records))
+        archive = self.root / 'with-inert-media.loom.json'
+        result, _ = self.convert(DESKTOP, 'loom', str(archive))
+        receipt = json.loads(result)
+        self.assertEqual(receipt['sourceAttachmentUris'], [jpeg.as_uri()])
+        self.assertEqual(receipt['sourceLocalAttachments'], 1)
+        entries = json.loads(archive.read_text())['entries']
+        media = entries[0]['payload']['blocks'][1]
+        self.assertEqual(media['mimeType'], 'image/jpeg')
+        self.assertTrue(media['data'].startswith('data:image/jpeg;base64,'))
+        extras = entries[2]['origin']['extras']
+        self.assertEqual(extras['antigravityRaw']['media'], records[2]['media'])
+        unavailable = extras['antigravityMedia']
+        self.assertEqual(unavailable, receipt['sourceUnavailableAttachments'])
+        self.assertEqual([item['status'] for item in unavailable], ['unavailable', 'unavailable'])
+        self.assertIn('Cannot read Antigravity attachment', unavailable[0]['reason'])
+        self.assertIn('MIME mismatch', unavailable[1]['reason'])
+
+    def test_latest_selects_workspace_and_automatically_snapshots(self):
+        self.log.write_bytes((FIXTURES / 'running-turn.jsonl').read_bytes())
+        output = self.root / 'latest-claude.jsonl'
+        result, _ = self.convert('--latest', 'claude', str(output), '--cwd', str(self.workspace),
+                                 '--store', 'antigravity-desktop')
+        receipt = json.loads(result)
+        self.assertEqual(receipt['sourceSessionId'], DESKTOP)
+        self.assertEqual(receipt['snapshot']['omittedRecords'], 3)
+        self.assertTrue(receipt['snapshot']['partialRecordOmitted'])
+        self.assertIn('stable fixture result', output.read_text())
+        self.assertNotIn('one result in the unfinished batch', output.read_text())
+
+    def test_latest_respects_store_and_workspace_boundaries(self):
+        scratch_home = self.root / 'codex-source'
+        rollouts = scratch_home / 'sessions'
+        projects = self.root / 'claude-projects'
+        rollouts.mkdir(parents=True)
+        projects.mkdir()
+        fixture = ROOT / 'testdata/codex/0.162.1/compacted-rollout.jsonl'
+        rows = [json.loads(line) for line in fixture.read_text().splitlines()]
+        codex_source = rollouts / 'rollout-workspace.jsonl'
+        wrong_workspace = rollouts / 'rollout-other.jsonl'
+
+        def write_codex(path, cwd, seconds):
+            rows[0]['payload']['cwd'] = str(cwd)
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            os.utime(path, (seconds, seconds))
+
+        write_codex(codex_source, self.workspace, 2)
+        write_codex(wrong_workspace, self.workspace.with_name(self.workspace.name + '-other'), 4)
+        claude_source = projects / 'other-source.jsonl'
+        claude_source.write_text(json.dumps({'type': 'user', 'sessionId': DESKTOP, 'cwd': str(self.workspace)}) + '\n')
+        os.utime(claude_source, (3, 3))
+        with patch.dict(os.environ, {'CODEX_HOME': str(scratch_home), 'CLAUDE_PROJECTS': str(projects)}):
+            output = self.root / 'latest-codex.jsonl'
+            result, _ = self.convert('--latest', 'codex', str(output), '--cwd', str(self.workspace),
+                                     '--store', 'codex', '--validation', 'artifact')
+        receipt = json.loads(result)
+        self.assertEqual(Path(receipt['source']), codex_source)
+        self.assertTrue(receipt['conversion']['activeContext'])
+        self.assertEqual(receipt['snapshot']['omittedRecords'], 0)
+
+    def test_checkpoint_slice_and_full_archive(self):
+        self.log.write_bytes((FIXTURES / 'checkpoint-active.jsonl').read_bytes())
+        claude = self.root / 'active-claude.jsonl'
+        archive = self.root / 'full.loom.json'
+        self.convert(DESKTOP, 'claude', str(claude))
+        self.convert(DESKTOP, 'loom', str(archive))
+        self.assertNotIn('pre-checkpoint fixture request', claude.read_text())
+        self.assertIn('The archived context concerned an earlier fixture.', claude.read_text())
+        self.assertIn('active fixture result', claude.read_text())
+        self.assertIn('pre-checkpoint fixture request', archive.read_text())
+
+    def test_opencode_conversion_uses_a_target_session_id(self):
+        fixture = (FIXTURES / 'checkpoint-active.jsonl').read_text().splitlines()
+        rows = [json.loads(line) for line in fixture[3:]]
+        rows[2].update(status='ERROR', error='Recorded fixture failure')
+        self.log.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        output = self.root / 'opencode.json'
+        result, _ = self.convert(DESKTOP, 'opencode', str(output))
+        self.assertTrue(json.loads(result)['sessionId'].startswith('ses_'))
+        self.assertIn('active fixture result', output.read_text())
 
 
 if __name__ == '__main__':

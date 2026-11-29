@@ -1,6 +1,6 @@
 # Conversion matrix
 
-Last reviewed: 2026-10-15. This describes the current checkout, not every vendor
+Last reviewed: 2026-11-28. This describes the current checkout, not every vendor
 version or a guarantee that every transcript converts without limitations.
 
 ## Routes
@@ -22,10 +22,11 @@ These are routing capabilities, **not per-cell test-pass or fidelity ratings**.
 | `cursor-ide` | C | C | C | L | C | A |
 | `hermes` | C | C | C | L | C | A |
 | `google-ai-studio` | C | C | C | L | C | A |
+| `antigravity` | C | C | C | L | C | A |
 | `loom` | C | C | C | L | C | A |
 <!-- routes:end -->
 
-There are no exporters for Cursor IDE, Hermes, or Google AI Studio. Cursor IDE
+There are no exporters for Antigravity, Cursor IDE, Hermes, or Google AI Studio. Cursor IDE
 and Cursor Agent are different formats; exporting a Cursor Agent transcript
 does not install a conversation in Cursor IDE. Same-format conversion is also
 subject to validation and is not necessarily a byte-for-byte file copy.
@@ -42,10 +43,12 @@ subject to validation and is not necessarily a byte-for-byte file copy.
 | Cursor IDE | `state.vscdb` plus composer ID, or extracted `{composer,bubbles}` JSON | Use the rich store, not an incomplete text/Agent export. Binary recovery currently covers grep, edit, and conversation search; unsupported recovery remains explicit. Uuid-only images are inlined from the bubble's own `context.selectedImages` path when that file is readable. |
 | Hermes | Session JSON with `messages[]` | Source has no per-message timestamps or recorded tool-error flag; do not invent them. |
 | Google AI Studio | Export JSON with `chunkedPrompt.chunks[]` | External media references are not automatically downloaded; missing source project/time metadata remains distinguishable. |
+| Google Antigravity CLI or desktop | `agent-convert convert` with a conversation UUID, unique title or search query, or `transcript_full.jsonl` path | Continuation selects the latest checkpoint and later records; Loom archives the full log. Tool results pair by position within the model turn. The installed CLI resolves recorded local attachments and supports `--snapshot`. Use `--surface cli` or `--surface desktop` to disambiguate. |
 | Loom | `loom.transcript.v0` JSON archive | Contains what its importer captured. An older incomplete archive cannot recover missing source data by itself. |
 
 `gais` is also accepted as an explicit source alias for `google-ai-studio`.
-Bare-ID discovery covers Claude Code, Codex, and Pi; use paths for other sources.
+Bare-ID discovery covers Claude Code, Codex, and Pi. The installed CLI also
+resolves Antigravity IDs using its local catalog.
 
 Recorded versions newer than `reviewedSourceVersion` produce an import warning
 and `sourceVersionBeyondReviewed: {observed, reviewed}` in conversion JSON.
@@ -106,7 +109,21 @@ in the artifact, so a warning does not imply that records were discarded.
 Continuation exports require at least one native user text turn in the active
 window. `--allow-empty-dialogue` permits deliberate tool-only archives and is
 recorded as `allowEmptyDialogue` in `--json` output. The `loom` archive target is
-exempt from this guard.
+exempt from this guard. An active Antigravity checkpoint can supply the
+continuation context when no new user turn follows it.
+
+Antigravity attachments with local paths are inlined by the installed CLI.
+Claude receives base64 images and PDF document blocks. Codex receives inline
+images and extracted PDF text with page images, and retains the original PDFs
+in the attachment directory. [Claude tool-result schema](https://raw.githubusercontent.com/anthropics/anthropic-sdk-python/main/src/anthropic/types/tool_result_block_param.py)
+
+Unavailable attachments from historical Antigravity steps are listed in
+`sourceUnavailableAttachments` in the conversion receipt. Active attachments
+still require readable bytes that match the recorded MIME type.
+
+OpenCode requires a recorded terminal status for each tool result. It can refuse
+Antigravity history with unknown result status or inert entries that its native
+export cannot represent.
 
 The IR and archive/carrier codecs distinguish native error flags, structured
 status evidence, heuristic guesses, and unrecorded status. Legacy `inferred`
@@ -149,6 +166,9 @@ can be repaired into a new file. See [the API-limit regression](./bugs/codex-cal
 ```sh
 loom convert <session-id-or-file> <target> <new-output-path>
 
+# Convert a cataloged Antigravity conversation:
+agent-convert convert <antigravity-id> codex --surface cli
+
 # Rich Cursor IDE acquisition, followed by a harness conversion:
 loom cursor-ide <state.vscdb> <composer-id> loom source.loom.json
 loom convert source.loom.json codex converted.codex.jsonl
@@ -164,7 +184,7 @@ round-trips is not native-history fidelity. See [product intent](../INTENT.md).
 ## Verification and maintenance
 
 - **Routing inventory:** `importByFormat` and `exportByFormat` in
-  [Formats.lean](../LoomConvert/Cli/Formats.lean) define the nine sources and six targets.
+  [Formats.lean](../LoomConvert/Cli/Formats.lean) define the ten sources and six targets.
   `node scripts/check-conversion-matrix.mjs` checks this table against those
   dispatchers, including aliases. It does not claim semantic correctness.
 - **Adapter behavior:** [target capabilities](../LoomOps/Interop.lean) and
@@ -172,7 +192,7 @@ round-trips is not native-history fidelity. See [product intent](../INTENT.md).
   metadata. Update this document when an importer, exporter, or limitation changes.
 - **Legacy cross-route audit:** [audit-lifecycle-matrix.mjs](../scripts/audit-lifecycle-matrix.mjs)
   has an explicit 8-source × 5-target inventory, without OpenCode. Its historical
-  expectations include carriers; it is not a 9 × 6 native-continuation certificate.
+  expectations include carriers; it covers the earlier source and target inventory.
 - **Verified Cursor IDE → Codex case:** synthetic recovery/native-history
   regressions and an actual synthetic Codex continuation passed, with exact
   prior-result recall, failure recognition, and zero new calls. See

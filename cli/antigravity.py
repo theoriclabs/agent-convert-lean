@@ -1,5 +1,6 @@
 """Discover local Antigravity conversations and hand them off to native clients."""
 
+import base64
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -9,6 +10,7 @@ from pathlib import Path
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -20,6 +22,9 @@ STORES = {'desktop': 'antigravity', 'cli': 'antigravity-cli'}
 SEARCH_STORES = {f'antigravity-{surface}': surface for surface in STORES}
 GENERATED = Path('.system_generated')
 DIALOGUE_TYPES = {'USER_INPUT': 'user', 'PLANNER_RESPONSE': 'assistant'}
+LOG_NAMES = ('transcript_full.jsonl', 'transcript.jsonl')
+RESULT_TYPES = {'GENERIC', 'VIEW_FILE', 'RUN_COMMAND', 'LIST_DIRECTORY', 'CODE_ACTION'}
+PENDING_STATUSES = ('RUNNING', 'PENDING')
 
 
 def data_root():
@@ -34,6 +39,23 @@ def thread_id(value):
     return canonical if canonical == value.lower() else None
 
 
+def local_file_path(uri, *, allow_bare=False):
+    if not isinstance(uri, str):
+        return None
+    if allow_bare and uri.startswith('/'):
+        path = uri
+    else:
+        try:
+            parsed = urlsplit(uri)
+            if (parsed.scheme != 'file' or parsed.netloc not in ('', 'localhost') or
+                    not parsed.path.startswith('/') or parsed.query or parsed.fragment):
+                return None
+            path = unquote(parsed.path, errors='strict')
+        except ValueError:
+            return None
+    return path if '\x00' not in path else None
+
+
 def local_workspaces(value):
     uris = value
     if isinstance(value, str):
@@ -45,16 +67,9 @@ def local_workspaces(value):
         return []
     paths = []
     for uri in uris:
-        if not isinstance(uri, str):
-            continue
-        try:
-            parsed = urlsplit(uri)
-        except ValueError:
-            continue
-        if parsed.scheme == 'file' and parsed.netloc in ('', 'localhost') and parsed.path.startswith('/'):
-            path = unquote(parsed.path, errors='replace')
-            if '\x00' not in path and path not in paths:
-                paths.append(path)
+        path = local_file_path(uri)
+        if path and path not in paths:
+            paths.append(path)
     return paths
 
 
@@ -182,17 +197,20 @@ def catalog(root):
             if thread.conversation is None or path.suffix == '.db':
                 thread.conversation = path
                 thread.modified = path.stat().st_mtime
-        for logs in (base / 'brain').glob(f'*/{GENERATED}/logs'):
-            ident = thread_id(logs.parent.parent.name)
+        for brain in (base / 'brain').glob('*'):
+            ident = thread_id(brain.name)
             if not ident:
                 continue
             # The full log retains fields that the documented short log can truncate.
-            for name in ('transcript_full.jsonl', 'transcript.jsonl'):
-                path = logs / name
-                if path.is_file() and path.stat().st_size:
+            for name in LOG_NAMES:
+                paths = (brain / GENERATED / 'logs' / name, brain / name)
+                found = next(((path, version) for path in paths if path.is_file() and
+                              (version := file_version(path)) and version[1]), None)
+                if found:
+                    path, version = found
                     thread = threads.setdefault((surface, ident), Thread(ident, surface))
                     thread.transcript = path
-                    thread.modified = max(thread.modified, path.stat().st_mtime)
+                    thread.modified = max(thread.modified, version[2] / 1_000_000_000)
                     break
 
     for catalog_surface, store in STORES.items():
@@ -261,26 +279,40 @@ def resolve(threads, reference, surface):
     return matches[0]
 
 
+def capture_log(path, *, allow_partial=True):
+    # Atomic replacements keep the old inode readable. Bound the read to the
+    # opened file's size so concurrent appenders cannot extend the export.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f'Antigravity transcript is not a regular file: {path}')
+        data = stream.read(before.st_size)
+        after = os.fstat(stream.fileno())
+    if (len(data) != before.st_size or after.st_size < before.st_size or
+            (after.st_size == before.st_size and after.st_mtime_ns != before.st_mtime_ns)):
+        raise ValueError(f'Antigravity transcript changed while reading: {path}. Retry after the write finishes')
+    if not data:
+        raise ValueError(f'Antigravity transcript is empty: {path}')
+    if not allow_partial and not data.endswith(b'\n'):
+        try:
+            json.loads(data.rsplit(b'\n', 1)[-1])
+        except ValueError:
+            raise ValueError(f'Antigravity transcript has a partial last record: {path}. '
+                             'Retry after the write finishes or use convert --snapshot') from None
+    return data
+
+
 def captured_log(thread):
     path = thread.transcript
     if path is None:
         raise ValueError(f'{thread.surface} conversation {thread.id} has no local JSONL transcript')
-    # Atomic replacements keep the old inode readable. Bound the read to the
-    # opened file's size so concurrent appenders cannot extend the export.
-    with path.open('rb') as stream:
-        data = stream.read(os.fstat(stream.fileno()).st_size)
-    if not data:
-        raise ValueError(f'Antigravity transcript is empty: {path}')
-    if not data.endswith(b'\n'):
-        try:
-            json.loads(data.rsplit(b'\n', 1)[-1])
-        except ValueError:
-            raise ValueError(f'Antigravity transcript has a partial last record: {path}. Retry after the write finishes') from None
-    return data
+    return capture_log(path, allow_partial=False)
 
 
-def dialogue(thread):
-    for number, line in enumerate(captured_log(thread).split(b'\n'), 1):
+def dialogue(thread, *, allow_partial=False):
+    data = capture_log(thread.transcript) if allow_partial else captured_log(thread)
+    lines = data.split(b'\n')
+    for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
         try:
@@ -288,6 +320,8 @@ def dialogue(thread):
             if not isinstance(row, dict):
                 raise ValueError('expected object')
         except ValueError:
+            if allow_partial and number == len(lines):
+                break
             raise ValueError(f'Invalid JSON object in {thread.transcript} at line {number}') from None
         kind = row.get('type')
         role = DIALOGUE_TYPES.get(kind) if isinstance(kind, str) else None
@@ -305,7 +339,9 @@ def matching_text(thread, words):
             return role, None, value
     if thread.transcript:
         try:
-            for row in dialogue(thread):
+            # Search can match completed dialogue before the active writer
+            # finishes its final record. Conversion applies snapshot policy.
+            for row in dialogue(thread, allow_partial=True):
                 if all(word in row['text'].casefold() for word in words):
                     return row['role'], row['index'], row['text']
         except (OSError, ValueError) as exc:
@@ -313,26 +349,190 @@ def matching_text(thread, words):
     return None
 
 
-def find(root, query, store, cwd, limit):
+def matching_threads(threads, query, store, cwd, limit):
     words = query.casefold().split()
     if not words:
         raise ValueError('Search query is empty')
-    hits = []
-    for thread in catalog(root):
-        if len(hits) >= limit:
-            break
+    remaining = limit
+    for thread in threads:
         if store and SEARCH_STORES.get(store) != thread.surface:
             continue
         if cwd and not any(cwd in workspace for workspace in thread.workspaces):
             continue
         match = matching_text(thread, words)
         if match:
-            role, index, value = match
-            info = thread.info()
-            hits.append({**info, 'store': f'antigravity-{thread.surface}', 'role': role, 'index': index,
-                         'file': info['transcript'] or info['conversationFile'],
-                         'snippet': ' '.join(value.split())[:400]})
+            yield thread, match
+            remaining -= 1
+            if remaining == 0:
+                break
+
+
+def find(root, query, store, cwd, limit):
+    hits = []
+    for thread, (role, index, value) in matching_threads(catalog(root), query, store, cwd, limit):
+        info = thread.info()
+        hits.append({**info, 'store': f'antigravity-{thread.surface}', 'role': role, 'index': index,
+                     'file': info['transcript'] or info['conversationFile'],
+                     'snippet': ' '.join(value.split())[:400]})
     return hits
+
+
+def thread_for_path(path, threads):
+    if path.name not in LOG_NAMES:
+        return None
+    for thread in threads:
+        if thread.transcript and thread.transcript.resolve() == path:
+            return thread
+    # A directly specified short log still belongs to the same conversation
+    # as the catalog's preferred full log. Direct paths keep the chosen file.
+    directory = conversation_directory(path)
+    for thread in threads:
+        if thread.transcript and conversation_directory(thread.transcript.resolve()) == directory:
+            return thread
+    return None
+
+
+def conversation_directory(path):
+    parent = path.parent
+    if parent.name == 'logs' and parent.parent.name == str(GENERATED):
+        return parent.parent.parent
+    return parent
+
+
+def observed_result(row):
+    status = row.get('status')
+    if status in ('DONE', 'ERROR'):
+        return True
+    content = row.get('content')
+    if status != 'RUNNING' or not isinstance(content, str) or not content.startswith('Created At: '):
+        return False
+    # Matches the importer's evidence for a tool that has returned a
+    # background-process handle while its subprocess is still running.
+    lines = content.split('\n', 2)
+    return len(lines) >= 2 and lines[1].startswith('Tool is running as a background task with task id:')
+
+
+def pending_tail(records):
+    """Return the cut position and unresolved names for the trailing planner batch."""
+    start = max((index for index, row in enumerate(records) if row.get('type') in
+                 ('USER_INPUT', 'PLANNER_RESPONSE')), default=0)
+    planner = records[start] if records and records[start].get('type') == 'PLANNER_RESPONSE' else {}
+    calls = planner.get('tool_calls')
+    names = [call.get('name') for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+    resolved = set()
+    position = 0
+    last_result = start
+    pending_records = []
+    for index in range(start, len(records)):
+        row = records[index]
+        kind, status = row.get('type'), row.get('status')
+        result = isinstance(kind, str) and kind in RESULT_TYPES and row.get('source') == 'MODEL'
+        observed = result and observed_result(row)
+        if observed:
+            last_result = index
+        if result and position < len(names):
+            if observed:
+                resolved.add(position)
+            position += 1
+        elif status in PENDING_STATUSES and not observed:
+            pending_records.append(index)
+    running = [name if isinstance(name, str) and name else 'tool'
+               for index, name in enumerate(names) if index not in resolved]
+    if running or (records and records[start].get('status') in PENDING_STATUSES):
+        return start, running
+    # A bookkeeping record may have remained RUNNING while the model tools
+    # finished. Only outstanding records after the last observed result trail.
+    return next((index for index in pending_records if index > last_result), len(records)), running
+
+
+def actual_mime(data):
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return 'image/gif'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return 'image/webp'
+    if data.startswith(b'%PDF-'):
+        return 'application/pdf'
+    return None
+
+
+def canonical_mime(mime):
+    if not isinstance(mime, str):
+        return None
+    mime = mime.lower()
+    return 'image/jpeg' if mime == 'image/jpg' else mime
+
+
+def media_data_uri(uri, mime):
+    path = local_file_path(uri, allow_bare=True)
+    if path is None:
+        raise ValueError(f'Antigravity attachment is not a local file: {uri!r}')
+    path = Path(path)
+    try:
+        # Nonblocking open also handles a path replaced by a FIFO before open.
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                raise OSError('not a regular file')
+            data = stream.read()
+            after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise OSError('changed during read')
+    except OSError as error:
+        raise ValueError(f'Cannot read Antigravity attachment {path}: {error}') from error
+    observed = actual_mime(data)
+    if observed is None or canonical_mime(mime) != observed:
+        raise ValueError(f'Antigravity attachment {path} MIME mismatch: recorded {mime!r}, found {observed or "unknown bytes"}')
+    return f'data:{observed};base64,' + base64.b64encode(data).decode('ascii')
+
+
+def inline_media(transcript):
+    """Inline active media and retain historical attachment data or diagnostics."""
+    uris = []
+    unavailable = []
+    for entry in transcript['entries']:
+        extras = entry['origin'].get('extras', {})
+        raw = extras.get('antigravityRaw') or {}
+        if entry.get('disposition') == 'historicalUnverified':
+            # A settings event and its user message can share one source step.
+            if raw.get('type') in DIALOGUE_TYPES:
+                continue
+            archived = []
+            attachments = raw.get('media')
+            if attachments is None:
+                continue
+            if not isinstance(attachments, list):
+                unavailable_media = {'status': 'unavailable', 'reason': 'Antigravity attachment metadata must be an array'}
+                extras['antigravityMedia'] = [unavailable_media]
+                unavailable.append(unavailable_media)
+                continue
+            for media in attachments:
+                record = {}
+                try:
+                    if not isinstance(media, dict):
+                        raise ValueError('Antigravity attachment metadata must be an object')
+                    mime, uri = media.get('mime_type'), media.get('uri')
+                    record.update(mimeType=mime, sourceUri=uri)
+                    record['data'] = media_data_uri(uri, mime)
+                    uris.append(uri)
+                except ValueError as error:
+                    record.update(status='unavailable', reason=str(error))
+                    unavailable.append(record)
+                archived.append(record)
+            if archived:
+                extras['antigravityMedia'] = archived
+            continue
+        for block in entry['payload'].get('blocks', []):
+            for media in block['content'] if block['type'] == 'toolResult' else (block,):
+                if media['type'] != 'media':
+                    continue
+                uri, mime = media['data'], media['mimeType']
+                media.update(data=media_data_uri(uri, mime), sourceUri=uri, mimeType=canonical_mime(mime))
+                uris.append(uri)
+    return uris, unavailable
 
 
 def lineage(thread, threads):

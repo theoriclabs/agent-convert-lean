@@ -1,10 +1,11 @@
-"""Project recorded PDF tool results into Codex text/image output, without rerunning tools."""
+"""Project recorded PDFs into native Codex text and image blocks."""
 import base64
 import copy
 import hashlib
 import json
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 
@@ -12,110 +13,145 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def pdf_base64(block):
+    if block.get('type') == 'media' and block.get('mimeType') == 'application/pdf':
+        prefix = 'data:application/pdf;base64,'
+        data = block.get('data', '')
+        if not data.startswith(prefix):
+            raise ValueError('Recorded PDF has no portable bytes; recover it before conversion')
+        return data[len(prefix):]
+    if block.get('type') == 'unmodeled' and block.get('label') == 'document':
+        raw = block.get('raw')
+        source = raw.get('source') if isinstance(raw, dict) else None
+        if (isinstance(source, dict) and source.get('type') == 'base64' and
+                source.get('media_type') == 'application/pdf' and isinstance(source.get('data'), str)):
+            return source['data']
+    return None
+
+
+def render_pdf(data, directory, number):
+    for program in ('pdftotext', 'pdftoppm'):
+        if not shutil.which(program):
+            raise ValueError(f'{program} is required for recorded PDFs; install Poppler (brew install poppler)')
+    if not data.startswith(b'%PDF-'):
+        raise ValueError('Recorded PDF bytes have no PDF header')
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = sha256(data)
+    prefix = f'{number:03d}-{digest[:12]}'
+    pdf = directory / (prefix + '.pdf')
+    pdf.write_bytes(data)
+    text_file = directory / (prefix + '.txt')
+    extraction = subprocess.run(['pdftotext', '-layout', str(pdf), str(text_file)],
+                                capture_output=True, text=True, timeout=60)
+    if extraction.returncode:
+        raise ValueError(f'Cannot extract recorded PDF: {extraction.stderr.strip()}')
+    rendering = subprocess.run(['pdftoppm', '-r', '120', '-png', str(pdf), str(directory / prefix)],
+                               capture_output=True, text=True, timeout=120)
+    if rendering.returncode:
+        raise ValueError(f'Cannot render recorded PDF: {rendering.stderr.strip()}')
+    pages = sorted(directory.glob(prefix + '-*.png'), key=lambda p: int(p.stem.rsplit('-', 1)[1]))
+    if not pages:
+        raise ValueError('Recorded PDF produced no page images')
+    return {'pdf': str(pdf), 'sha256': digest, 'text': text_file.read_text(),
+            'pageFiles': [str(page) for page in pages], 'renderDpi': 120}
+
+
+def source_call(transcript, result):
+    ref = result['call']
+    if ref.get('kind') != 'resolved':
+        raise ValueError('Cannot attribute a PDF result to an unresolved source call')
+    call = transcript['entries'][int(ref['entry'])]['payload']['blocks'][int(ref['block'])]
+    if not call.get('id'):
+        raise ValueError('PDF result has no recorded source call ID')
+    return call
+
+
 def project(transcript, directory):
     """Return a fresh IR plus a ledger; original source blocks remain in the ledger."""
     prepared = copy.deepcopy(transcript)
     ledger = []
     for entry_index, entry in enumerate(prepared['entries']):
-        payload = entry['payload']
-        if payload['type'] != 'envMsg':
+        if entry.get('disposition', 'native') != 'native':
             continue
-        for block_index, block in enumerate(payload['blocks']):
-            if block['type'] != 'toolResult':
+        payload = entry['payload']
+        for block_index, block in enumerate(payload.get('blocks', [])):
+            if payload['type'] == 'envMsg' and block['type'] == 'toolResult':
+                contents = block['content']
+            elif payload['type'] in ('userMsg', 'otherMsg', 'assistantMsg'):
+                contents = [block]
+            else:
                 continue
-            for content_index, content in enumerate(block['content']):
-                if content.get('type') != 'unmodeled' or content.get('label') != 'document':
+            for content_index, content in enumerate(contents):
+                encoded = pdf_base64(content)
+                if encoded is None:
                     continue
-                raw = content.get('raw', {})
-                source = raw.get('source', {})
-                if source.get('type') != 'base64' or source.get('media_type') != 'application/pdf':
-                    continue
-                for program in ('pdftotext', 'pdftoppm'):
-                    if not shutil.which(program):
-                        raise ValueError(f'{program} is required for recorded PDF results; install Poppler (brew install poppler)')
-                ref = block['call']
-                if ref.get('kind') != 'resolved':
-                    raise ValueError('Cannot attribute a PDF result to an unresolved source call')
-                call = prepared['entries'][int(ref['entry'])]['payload']['blocks'][int(ref['block'])]
-                call_id = call.get('id')
-                if not call_id:
-                    raise ValueError('PDF result has no recorded source call ID')
-                data = base64.b64decode(source['data'], validate=True)
-                if not data.startswith(b'%PDF-'):
-                    raise ValueError('Recorded PDF bytes have no PDF header')
-                directory.mkdir(parents=True, exist_ok=True)
-                prefix = f'{len(ledger) + 1:03d}-{sha256(data)[:12]}'
-                pdf = directory / (prefix + '.pdf')
-                pdf.write_bytes(data)
-                text_file = directory / (prefix + '.txt')
-                extraction = subprocess.run(['pdftotext', '-layout', str(pdf), str(text_file)],
-                                            capture_output=True, text=True, timeout=60)
-                if extraction.returncode:
-                    raise ValueError(f'Cannot extract recorded PDF: {extraction.stderr.strip()}')
-                rendering = subprocess.run(['pdftoppm', '-r', '120', '-png', str(pdf), str(directory / prefix)],
-                                          capture_output=True, text=True, timeout=120)
-                if rendering.returncode:
-                    raise ValueError(f'Cannot render recorded PDF: {rendering.stderr.strip()}')
-                pages = sorted(directory.glob(prefix + '-*.png'),
-                               key=lambda p: int(p.stem.rsplit('-', 1)[1]))
-                if not pages:
-                    raise ValueError('Recorded PDF produced no page images')
-                text = text_file.read_text()
-                label = Path(str(call.get('arguments', {}).get('file_path', 'recorded.pdf'))).name
-                replacement = {'type': 'text', 'text': f'[Text extracted from recorded PDF: {label}]\n{text}'}
-                block['content'][content_index] = replacement
-                ledger.append({'callId': call_id, 'entry': entry_index, 'block': block_index,
-                               'contentIndex': content_index, 'originalBlock': content, 'replacementText': replacement['text'],
-                               'pdf': str(pdf), 'sha256': sha256(data), 'text': text,
-                               'pageFiles': [str(page) for page in pages], 'renderDpi': 120})
+                call = source_call(transcript, block) if block['type'] == 'toolResult' else {}
+                arguments = call.get('arguments')
+                path = arguments.get('file_path') if isinstance(arguments, dict) else None
+                label = Path(str(path or content.get('sourceUri') or 'recorded.pdf')).name
+                document = render_pdf(base64.b64decode(encoded, validate=True), directory, len(ledger) + 1)
+                marker = 'agent-convert-pdf-' + uuid.uuid4().hex
+                replacement = {'type': 'text', 'text': marker}
+                if block['type'] == 'toolResult':
+                    contents[content_index] = replacement
+                else:
+                    payload['blocks'][block_index] = replacement
+                ledger.append({**document, 'marker': marker, 'callId': call.get('id'), 'entry': entry_index,
+                               'block': block_index, 'contentIndex': content_index, 'originalBlock': content,
+                               'replacementText': f'[Text extracted from recorded PDF: {label}]\n{document["text"]}'})
     return prepared, ledger
 
 
+def native_items(document):
+    return [{'type': 'input_text', 'text': document['replacementText']}] + [
+        {'type': 'input_image', 'image_url': 'data:image/png;base64,' + base64.b64encode(Path(page).read_bytes()).decode()}
+        for page in document['pageFiles']]
+
+
 def attach(rows, ledger):
-    by_call = {}
-    for document in ledger:
-        by_call.setdefault(document['callId'], []).append(document)
+    documents = {document['marker']: document for document in ledger}
     attached = set()
     for row in rows:
         payload = row.get('payload', {})
-        if payload.get('type') not in ('function_call_output', 'custom_tool_call_output'):
+        if row.get('type') != 'response_item':
             continue
-        output = payload['output']
-        # Codex's native output content union uses input_text, including tools.
-        if isinstance(output, list):
-            for item in output:
-                if item.get('type') == 'output_text':
-                    item['type'] = 'input_text'
-        documents = by_call.get(payload.get('call_id'), [])
-        if not documents:
-            # Loom may remap wire IDs. Recover the authenticated source ID.
-            mapping = row.get('_agent_convert_call_id', {})
-            documents = by_call.get(mapping.get('source'), [])
-        if not documents:
+        if payload.get('type') in ('function_call_output', 'custom_tool_call_output'):
+            field = 'output'
+            call_id = row.get('_agent_convert_call_id', {}).get('source') or payload.get('call_id')
+        elif payload.get('type') == 'message':
+            field = 'content'
+            call_id = None
+        else:
             continue
-        if isinstance(output, str):
-            output = [{'type': 'input_text', 'text': output}]
-            payload['output'] = output
+        output = payload[field]
+        contents = [{'type': 'input_text', 'text': output}] if isinstance(output, str) else output
+        projected = []
         records = []
-        inserted = 0
-        for document in documents:
-            position = document['contentIndex'] + inserted
-            if output[position].get('text') != document['replacementText']:
+        for item in contents:
+            # Codex's native tool output union uses input_text for each string block.
+            if field == 'output' and item.get('type') == 'output_text':
+                item['type'] = 'input_text'
+            marker = item.get('text')
+            document = documents.get(marker)
+            if document is None:
+                projected.append(item)
+                continue
+            if marker in attached or document['callId'] != call_id:
                 raise ValueError('PDF projection lost its source content position')
-            images = []
-            for file in document['pageFiles']:
-                data = Path(file).read_bytes()
-                images.append({'type': 'input_image', 'image_url': 'data:image/png;base64,' +
-                               base64.b64encode(data).decode()})
-            output[position + 1:position + 1] = images
-            inserted += len(images)
+            items = native_items(document)
+            if item['type'] == 'output_text':
+                items[0]['type'] = 'output_text'
+            projected.extend(items)
             records.append({'originalBlock': document['originalBlock'], 'sha256': document['sha256'],
                             'renderDpi': document['renderDpi'],
                             'pageSha256': [sha256(Path(p).read_bytes()) for p in document['pageFiles']]})
-            attached.add((document['entry'], document['block'], document['contentIndex']))
-        row['_agent_convert_pdf_results'] = {'protocol': 'agent-convert.pdf-results.v1', 'documents': records}
+            attached.add(marker)
+        if records:
+            payload[field] = projected
+            key = '_agent_convert_pdf_results' if field == 'output' else '_agent_convert_pdf_attachments'
+            row[key] = {'protocol': 'agent-convert.pdf-results.v1', 'documents': records}
     if len(attached) != len(ledger):
-        raise ValueError('Some recorded PDF results did not become native tool outputs; refusing publication')
+        raise ValueError('Some recorded PDFs did not reach native Codex history; refusing publication')
 
 
 def save_originals(ledger, directory):

@@ -29,6 +29,7 @@ inductive Format where
   | hermes
   | googleAiStudio
   | openCode
+  | antigravity
   | other (name : String)
   deriving Repr, DecidableEq
 
