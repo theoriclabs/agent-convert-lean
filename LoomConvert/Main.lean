@@ -439,7 +439,7 @@ elab "loomCoreRevision%" : term => do
   let revision := loom.coreRevision.get (← getOptions)
   elabTerm (Syntax.mkStrLit revision) (some (mkConst ``String))
 
-def coreVersion : String := "0.2.0-preview.6"
+def coreVersion : String := "0.2.0-preview.7"
 def coreProtocol : String := "loom.cli.v1"
 def coreRevision : String := loomCoreRevision%
 def coreSourceRepository : String := "https://github.com/theoriclabs/agent-convert-lean"

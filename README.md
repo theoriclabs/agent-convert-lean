@@ -1,6 +1,11 @@
 # agent-convert
 
-Convert coding-agent sessions between harnesses with Loom:
+Convert coding-agent sessions between harnesses with Loom. Google Antigravity
+CLI and desktop are supported sources starting with v0.2.0-preview.7. Use
+`agent-convert` to hand off a local Antigravity conversation directly to Codex
+or Claude Code. See [Antigravity conversion](#google-antigravity).
+
+For a transcript file, the Loom core also supports:
 
 ```sh
 loom convert <session-id-or-file> <target> [output]
@@ -88,7 +93,7 @@ writes other targets to stdout. File generation and harness installation are
 separate steps for other targets. Run `loom` for options.
 
 Targets: `claude`, `codex`, `pi`, `cursor-agent`, `opencode`, `loom`.
-Also imports Cursor IDE, Hermes, and Google AI Studio. Source acquisition and
+Also imports Antigravity CLI and desktop, Cursor IDE, Hermes, and Google AI Studio. Source acquisition and
 target handoff details are in the [conversion matrix](./docs/conversion-matrix.md).
 
 For Cursor IDE's native `agent-transcripts/.../*.jsonl` exports, Loom recovers
@@ -123,14 +128,16 @@ defaults. Add `--surface cli` or `--surface desktop` to select a surface.
 When the catalog has no workspace, conversion uses the current directory.
 
 ```sh
-agent-convert convert "Homepage Redesign And Simplification" codex
+agent-convert convert "distinctive conversation title" codex
 agent-convert convert <conversation-id> claude --surface cli --snapshot
 agent-convert convert /path/to/transcript_full.jsonl loom archive.loom.json
 ```
 
 Continuation uses the latest checkpoint summary and subsequent records. A Loom
-archive keeps the full transcript. Conversion resolves recorded local image and
-PDF attachments and reports missing or unreadable files.
+archive keeps the full transcript. Completed tool calls and their recorded
+results become native history in Codex and Claude Code. The CLI resolves local
+image and PDF attachments. Missing historical attachments appear in the
+conversion receipt.
 
 Use `--surface` on thread commands or `--store` on `find` to narrow discovery.
 

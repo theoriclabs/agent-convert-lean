@@ -11,6 +11,11 @@ apply. **L** = limited Cursor Agent transcript export (no native result records)
 **A** = Loom archive of the imported IR, not a runnable harness session.
 These are routing capabilities, **not per-cell test-pass or fidelity ratings**.
 
+Google Antigravity CLI and desktop are covered as conversion sources in
+v0.2.0-preview.7. The installed `agent-convert` CLI offers a one-step handoff to
+Codex or Claude Code by conversation UUID, unique title or query, or local
+`transcript_full.jsonl` path.
+
 <!-- routes:start -->
 | Source ↓ / target → | `claude` | `codex` | `pi` | `cursor-agent` | `opencode` | `loom` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -220,6 +225,11 @@ round-trips is not native-history fidelity. See [product intent](../INTENT.md).
 - **Requirements checks:** the full requirements build now passes and runs in
   `scripts/verify-local.sh`. Keep known validation gaps
   and vendor versions visible when adding new test results.
+- **Antigravity coverage:** `scripts/test-antigravity.py` and
+  `scripts/test-agent-convert.py` cover positional tool history, active
+  checkpoints, snapshots, local image and PDF attachments, and both Codex and
+  Claude output. `test-agent-convert.py --native` also checks what Codex sends
+  to a localhost provider after resuming the conversion.
 
 For a newly verified route, record the source variant, target version, content
 classes, native/carrier/refusal behavior, and whether an actual continuation

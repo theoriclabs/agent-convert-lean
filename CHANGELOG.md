@@ -5,13 +5,18 @@ lands; move them into a dated version section when publishing a release.
 
 ## [Unreleased]
 
+## [0.2.0-preview.7] - 2026-11-28
+
+- Convert Antigravity CLI and desktop conversations directly by ID, title, or
+  transcript path. Preserve native tool history, local attachments, the active
+  checkpoint, and available catalog metadata. Use `--snapshot` for live logs.
+- Keep returned Antigravity background-task handles in snapshots. Report
+  unavailable historical attachments in receipts, accept the `image/jpg` alias,
+  and read command exit codes from single-header results.
 - Share the Loom IR, JSON accessors, and sidecar publication logic across
   converters while preserving each format's historical record fields.
 - Preserve custom Codex tool calls and report when Codex omits tool-image
   detail preferences in the serialized request.
-- Convert Antigravity CLI and desktop conversations directly by ID, title, or
-  transcript path. Preserve native tool history, local attachments, the active
-  checkpoint, and available catalog metadata. Use `--snapshot` for live logs.
 - Apply checked Codex image and PDF projection to other imported session formats.
 - Start session handoffs with a shorter skill installed for Codex, Claude Code,
   and Antigravity. Expose the checked CLI workflow and Antigravity discovery over MCP.
@@ -326,7 +331,8 @@ First public prerelease of the Lean session converter.
   must build from source with the pinned Lean toolchain. Cursor IDE extraction
   requires `sqlite3`; the optional MCP server requires Node.js.
 
-[Unreleased]: https://github.com/theoriclabs/agent-convert-lean/compare/v0.2.0-preview.6...HEAD
+[Unreleased]: https://github.com/theoriclabs/agent-convert-lean/compare/v0.2.0-preview.7...HEAD
+[0.2.0-preview.7]: https://github.com/theoriclabs/agent-convert-lean/releases/tag/v0.2.0-preview.7
 [0.2.0-preview.6]: https://github.com/theoriclabs/agent-convert-lean/releases/tag/v0.2.0-preview.6
 [0.2.0-preview.5]: https://github.com/theoriclabs/agent-convert-lean/releases/tag/v0.2.0-preview.5
 [0.2.0-preview.4]: https://github.com/theoriclabs/agent-convert-lean/releases/tag/v0.2.0-preview.4
