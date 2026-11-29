@@ -707,6 +707,32 @@ OpenCode 1.1.34 importer/exporter in a temporary store; text-only errors retain
 their native failure state. This is explicit refusal of unsupported failed
 media, not a claim that OpenCode error states now support attachments.
 
+### v0.2.0-preview.7 release checks
+
+The macOS ARM64 candidate built from `4e834be9b42ca83acf02da7f4dbffbdde2dccd7e`
+passed Antigravity CLI and desktop fixture checks. These cover native tool
+records, active checkpoints, snapshots, and attachment handling for Codex and
+Claude Code. The Codex test also resumed the output against a localhost provider
+and verified the serialized request. [Release manifest](https://github.com/theoriclabs/agent-convert-lean/releases/download/v0.2.0-preview.7/release-manifest.json)
+
+Claude Code 2.1.332 passed all four tools-disabled live probes on 2026-11-28
+using only public synthetic fixtures and the unpacked release binary. Its
+SHA-256 was
+`ac516a203823d5b885d240f0e6fca0cddc4e324322c28fee3e6ef063ded6e0f6`.
+
+- From Codex 0.144.1, Claude recalled the synthetic task viewer, exit code 0,
+  and `README.md` as the only modified file.
+- From Codex 0.153.0, Claude recalled the synthetic task viewer, exit code 0,
+  and one modified file, `README.md`.
+- From Codex 0.162.1, Claude recalled the synthetic preview deployment and
+  that `git status --short` succeeded and found uncommitted changes to `README.md`.
+- From the Claude summary fixture, Claude recalled PostgreSQL and
+  the migration codename `violet-river`.
+
+Pi 0.84.2's installed reader retained the native and projected compaction
+summaries in the active model input. Its OAuth refresh returned HTTP 401
+`invalid_refresh_token` before the live recall request.
+
 ### Requirements verdict
 
 The requirements case describes an experimental developer-preview candidate
